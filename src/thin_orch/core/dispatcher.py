@@ -54,16 +54,17 @@ _SHORT_ACK_SET: frozenset[str] = frozenset(
 _FENCED_CODE_RX = re.compile(r"```[\s\S]*?```")
 _INLINE_CODE_RX = re.compile(r"`[^`\n]+`")
 
-_ACTION_VERB_RX = re.compile(
-    r"\b(?:implement|build|fix|refactor|debug|audit|review|benchmark|migrate|wire|design|spec|"
+_ACTION_VERB_PATTERN = (
+    r"(?:implement|build|fix|refactor|debug|audit|review|benchmark|migrate|wire|design|spec|"
     r"analyze|analyse|train|test|write|create|update|add|remove|delete|edit|patch|port|"
     r"find|grep|search|count|list|check|inspect|read|confirm|show|locate|scan|trace|verify|"
-    r"measure|evaluate|tune|run|open|deploy|clean|simplify|reduce|split)\b",
-    re.IGNORECASE,
+    r"measure|evaluate|tune|run|open|deploy|publish|draft|ship|sync|clean|simplify|reduce|split)"
 )
+_ACTION_VERB_RX = re.compile(rf"\b{_ACTION_VERB_PATTERN}\b", re.IGNORECASE)
 _HEAVY_ACTION_RX = re.compile(
     r"\b(?:implement|build|fix|refactor|debug|audit|review|benchmark|migrate|wire|design|spec|"
-    r"analyze|analyse|train|test|write|create|update|add|remove|delete|edit|patch|port|deploy|simplify)\b",
+    r"analyze|analyse|train|test|write|create|update|add|remove|delete|edit|patch|port|"
+    r"deploy|publish|draft|ship|sync|simplify)\b",
     re.IGNORECASE,
 )
 _PURE_LOOKUP_RX = re.compile(
@@ -93,14 +94,8 @@ _ORDINAL_SPLIT_RX = re.compile(
     re.IGNORECASE,
 )
 _COMPOUND_SPLIT_RX = re.compile(
-    r"(?:\s*;\s+|\.\s+Also\s+|\s+and\s+also\s+|\s+plus\s+|,\s+and\s+(?=(?:"
-    r"implement|build|fix|refactor|debug|audit|review|benchmark|migrate|wire|design|spec|"
-    r"analyze|analyse|train|test|write|create|update|add|remove|delete|edit|patch|port|"
-    r"find|grep|search|count|list|check|inspect|read|verify|measure|evaluate|tune|run)\b)|"
-    r"\s+and\s+(?=(?:"
-    r"implement|build|fix|refactor|debug|audit|review|benchmark|migrate|wire|design|spec|"
-    r"analyze|analyse|train|test|write|create|update|add|remove|delete|edit|patch|port|"
-    r"find|grep|search|count|list|check|inspect|read|verify|measure|evaluate|tune|run)\b))",
+    rf"(?:\s*;\s+|\.\s+Also\s+|\s+and\s+also\s+|\s+plus\s+|,\s+and\s+(?={_ACTION_VERB_PATTERN}\b)|"
+    rf"\s+and\s+(?={_ACTION_VERB_PATTERN}\b))",
     re.IGNORECASE,
 )
 

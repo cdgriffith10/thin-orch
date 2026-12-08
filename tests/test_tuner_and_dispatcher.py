@@ -341,6 +341,10 @@ class TestDispatcherAndAdapters(unittest.TestCase):
         self.assertIn("```python\n1. not a task\n```", slices[0])
         self.assertIn("Clean docs", slices[-1])
 
+        # Compound imperative splits on orchestration verbs (publish, deploy, wire, etc.)
+        compound = split_prompt_tasks("audit thin-orch hooks and publish blog post to drake-site")
+        self.assertEqual(compound, ["audit thin-orch hooks", "publish blog post to drake-site"])
+
         # Stage 0 scoring
         web = score_task("Search online for latest Python 3.14 release notes")
         self.assertEqual(web.fast_role, "finder")
