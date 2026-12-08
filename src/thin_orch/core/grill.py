@@ -57,20 +57,20 @@ _TIER1_EXPLICIT_RX = re.compile(
     r"run\s+(?:an?\s+)?interview|"
     r"ask\s+(?:me\s+)?clarifying\s+questions(?:\s+before\s+(?:coding|building|implementing|starting|writing))?|"
     r"ask\s+(?:me\s+)?questions\s+before\s+(?:coding|building|implementing|starting|writing)|"
-    r"poke\s+holes\s+in\s+(?:this|my)\s+(?:spec|plan|design|idea|proposal)|"
-    r"stress[- ]test\s+(?:this|my)\s+(?:plan|spec|design|architecture|proposal)|"
+    r"poke\s+holes\s+in\s+(?:this|my|our|the)\s+(?:[\w-]+\s+){0,2}(?:spec|plan|design|idea|proposal|architecture)|"
+    r"stress[\s-]*test\s+(?:this|my|our|the)\s+(?:[\w-]+\s+){0,2}(?:plan|spec|design|architecture|proposal|idea)|"
     r"play\s+devil['\u2019]?s\s+advocate|"
     r"challenge\s+my\s+assumptions|"
-    r"interrogate\s+(?:this|my)\s+(?:plan|spec|design)"
+    r"interrogate\s+(?:this|my|our|the)\s+(?:[\w-]+\s+){0,2}(?:plan|spec|design|architecture|proposal)"
     r")\b",
     re.IGNORECASE,
 )
 _TIER2_SOFT_RX = re.compile(
     r"\b(?:"
-    r"red[- ]team\s+(?:this|my)\s+(?:plan|spec|design)|"
-    r"pressure[- ]test\s+(?:this|my)\s+(?:plan|spec|design)|"
-    r"what\s+am\s+i\s+missing\s+in\s+(?:this|my)\s+(?:plan|spec|design)|"
-    r"let['\u2019]?s\s+align\s+on\s+the\s+(?:design|spec|plan)\s+before"
+    r"red[\s-]*team\s+(?:this|my|our|the)\s+(?:[\w-]+\s+){0,2}(?:plan|spec|design|architecture|proposal)|"
+    r"pressure[\s-]*test\s+(?:this|my|our|the)\s+(?:[\w-]+\s+){0,2}(?:plan|spec|design|architecture|proposal|idea)|"
+    r"what\s+am\s+i\s+missing\s+in\s+(?:this|my|our|the)\s+(?:[\w-]+\s+){0,2}(?:plan|spec|design|architecture|proposal)|"
+    r"let['\u2019]?s\s+align\s+on\s+the\s+(?:[\w-]+\s+){0,2}(?:design|spec|plan|architecture)\s+before"
     r")\b",
     re.IGNORECASE,
 )

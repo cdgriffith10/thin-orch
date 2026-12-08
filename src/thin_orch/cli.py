@@ -338,7 +338,8 @@ def _cmd_grill_reset(args: argparse.Namespace) -> int:
 
 def _cmd_grill_check(args: argparse.Namespace) -> int:
     cfg = load_config()
-    res = grill_check_prompt(args.prompt, cfg=cfg)
+    use_jev = not getattr(args, "offline", False) and cfg.jev_mode != "off"
+    res = grill_check_prompt(args.prompt, cfg=cfg, use_jev=use_jev)
     if args.json:
         print(json.dumps(dataclasses.asdict(res), indent=2))
     else:
@@ -483,6 +484,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gr_ck = gr_sub.add_parser("check", help="Check whether a prompt triggers grill mode.")
     p_gr_ck.add_argument("prompt", help="Prompt text to classify.")
+    p_gr_ck.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run offline classifier only (skip Jev even when configured).",
+    )
     p_gr_ck.add_argument("--json", action="store_true", help="Output JSON.")
     p_gr_ck.set_defaults(func=_cmd_grill_check)
 

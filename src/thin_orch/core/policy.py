@@ -93,7 +93,7 @@ USER_MODEL_REQ_RX = re.compile(
     r"fable(?:-5\.2)?|flash_lite|flash-lite|flash|inherit|"
     r"gemini-2\.5-(?:pro|flash-lite|flash)|"
     r"gpt-5(?:\.4-mini|\.3-codex|\.4|-mini)?|gpt-4\.1(?:-mini|-nano)?|gpt-4o(?:-mini)?|"
-    r"o3|o4-mini|gpt-5\.6-(?:sol|terra))\b)",
+    r"o3|o4-mini)\b)",
     re.IGNORECASE,
 )
 

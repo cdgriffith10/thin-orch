@@ -111,7 +111,6 @@ PRICING_CATALOG: dict[str, ModelPricing] = {
     "gpt-5": OPUS_5_5,
     "gpt-5.4": OPUS_5_5,
     "o3": OPUS_5_5,
-    "gpt-5.6-terra": OPUS_5_5,
     "sonnet": SONNET_5_5,
     "sonnet-5.5": SONNET_5_5,
     "claude-sonnet": SONNET_5_5,
@@ -122,7 +121,6 @@ PRICING_CATALOG: dict[str, ModelPricing] = {
     "gpt-5.3-codex": SONNET_5_5,
     "gpt-4.1": SONNET_5_5,
     "gpt-4o": SONNET_5_5,
-    "gpt-5.6-sol": SONNET_5_5,
     "haiku": HAIKU_5_5,
     "haiku-5-5": HAIKU_5_5,
     "haiku-5.5": HAIKU_5_5,
@@ -165,7 +163,6 @@ MODEL_TIER_ALIASES: dict[str, str] = {
     "gpt-5.3-codex": "mid",
     "gpt-4.1": "mid",
     "gpt-4o": "mid",
-    "gpt-5.6-sol": "mid",
     "opus": "high",
     "opus-5.5": "high",
     "claude-opus-4-6": "high",
@@ -178,14 +175,13 @@ MODEL_TIER_ALIASES: dict[str, str] = {
     "gpt-5": "high",
     "gpt-5.4": "high",
     "o3": "high",
-    "gpt-5.6-terra": "high",
 }
 
 _TIER_PATTERN_RULES: tuple[tuple[re.Pattern[str], str, ModelPricing], ...] = (
     (re.compile(r"(?<![a-z0-9])(?:haiku|flash[-_]?lite|mini|nano)(?![a-z0-9])", re.IGNORECASE), "fast", HAIKU_5_5),
-    (re.compile(r"(?<![a-z0-9])(?:sonnet|flash|codex|sol|gpt-4\.1|gpt-4o)(?![a-z0-9])", re.IGNORECASE), "mid", SONNET_5_5),
+    (re.compile(r"(?<![a-z0-9])(?:sonnet|flash|codex|gpt-4\.1|gpt-4o)(?![a-z0-9])", re.IGNORECASE), "mid", SONNET_5_5),
     (re.compile(r"(?<![a-z0-9])fable(?![a-z0-9])", re.IGNORECASE), "high", FABLE_5_2),
-    (re.compile(r"(?<![a-z0-9])(?:opus|terra|inherit|pro|gpt-5(?:\.\d+)?|o3)(?![a-z0-9])", re.IGNORECASE), "high", OPUS_5_5),
+    (re.compile(r"(?<![a-z0-9])(?:opus|inherit|pro|gpt-5(?:\.\d+)?|o3)(?![a-z0-9])", re.IGNORECASE), "high", OPUS_5_5),
 )
 
 

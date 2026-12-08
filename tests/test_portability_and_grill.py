@@ -348,15 +348,25 @@ class TestDispatcherPortability(unittest.TestCase):
     def test_zero_personal_or_drake_leaks_in_src(self) -> None:
         forbidden = ("roles-core", "microlab", "drake-os")
         user_home_rx = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+        private_model_rx = re.compile(r"gpt-5\.6-(?:sol|terra)", re.IGNORECASE)
         src_root = REPO_ROOT / "src"
-        for path in src_root.rglob("*"):
-            if not path.is_file() or "__pycache__" in path.parts:
-                continue
+        scan_paths = [
+            p for p in src_root.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        ]
+        readme = REPO_ROOT / "README.md"
+        if readme.is_file():
+            scan_paths.append(readme)
+        for path in scan_paths:
             txt = path.read_text(encoding="utf-8", errors="replace")
             low = txt.lower()
-            self.assertIsNone(user_home_rx.search(txt), f"Found personal /Users/ path in {path}")
-            for needle in forbidden:
-                self.assertNotIn(needle.lower(), low, f"Found {needle!r} in {path}")
+            self.assertIsNone(private_model_rx.search(txt), f"Found private gpt-5.6 model reference in {path}")
+            self.assertNotIn("gpt-5.6-sol", low, f"Found private gpt-5.6-sol in {path}")
+            self.assertNotIn("gpt-5.6-terra", low, f"Found private gpt-5.6-terra in {path}")
+            if path != readme:
+                self.assertIsNone(user_home_rx.search(txt), f"Found personal /Users/ path in {path}")
+                for needle in forbidden:
+                    self.assertNotIn(needle.lower(), low, f"Found {needle!r} in {path}")
 
 
 class TestModelsAndGuards(unittest.TestCase, _IsolatedEnvMixin):
@@ -620,11 +630,14 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
             "interview me before we start",
             "ask me clarifying questions before coding",
             "poke holes in this spec",
+            "poke holes in this architecture spec",
             "stress-test my plan for migrating Postgres",
+            "stress-test our new migration architecture",
+            "pressure-test the billing design",
             "play devil's advocate on this API contract",
         ]
         for p in tps:
-            res = grill_mod.check_prompt(p)
+            res = grill_mod.check_prompt(p, use_jev=False)
             self.assertTrue(res.is_grill, f"Expected TP for {p!r}, got {res}")
 
         fps = [
@@ -632,11 +645,12 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
             "<task-notification>Completed task: interview me</task-notification> Run git status",
             "SUB-GOAL: grill me on the database schema\nImplement the migration",
             "Check https://example.com/grilled-chicken-recipe and parse ingredients",
+            "fix the grill hook",
             "fix the grill hook so it handles edge cases",
             "don't ask clarifying questions, just build the login endpoint",
         ]
         for p in fps:
-            res = grill_mod.check_prompt(p)
+            res = grill_mod.check_prompt(p, use_jev=False)
             self.assertFalse(res.is_grill, f"Expected FP exclusion for {p!r}, got {res}")
 
         # Jev grill_intent activates grill for neutral phrasing, unless negated/meta
@@ -879,13 +893,18 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
         self.assertFalse(grill_mod.get_status("ag-sub")["active"])
 
     def test_cli_grill_status_reset_check(self) -> None:
-        # check TP
-        out_ck = io.StringIO()
-        with redirect_stdout(out_ck):
-            rc = main(["grill", "check", "--json", "stress-test my plan"])
-        self.assertEqual(rc, 0)
-        ck_data = json.loads(out_ck.getvalue())
-        self.assertTrue(ck_data["is_grill"])
+        # check TP (including multi-word modifier phrase and --offline flag)
+        for argv, expected in (
+            (["grill", "check", "--json", "stress-test my plan"], True),
+            (["grill", "check", "--offline", "--json", "poke holes in this architecture spec"], True),
+            (["grill", "check", "--offline", "--json", "fix the grill hook"], False),
+        ):
+            out_ck = io.StringIO()
+            with redirect_stdout(out_ck):
+                rc = main(argv)
+            self.assertEqual(rc, 0)
+            ck_data = json.loads(out_ck.getvalue())
+            self.assertEqual(ck_data["is_grill"], expected, f"Unexpected result for {argv}: {ck_data}")
 
         # Activate a session then inspect via status and clear via reset
         grill_mod.handle_user_prompt("cli-grill-1", "poke holes in this spec")
