@@ -73,3 +73,6 @@ class AntigravityAdapter(BaseAdapter):
 
     def format_post_warn(self, notice: str) -> dict[str, Any]:
         return {"systemMessage": notice}
+
+    def format_user_prompt_context(self, context: str) -> dict[str, Any]:
+        return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}

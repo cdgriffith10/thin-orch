@@ -50,6 +50,7 @@ DEFAULT_TIER_MODELS: dict[str, dict[str, str]] = {
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "enforce",  # enforce | warn | audit
+    "delegation_level": 0.5,
     "max_inline_calls": 2,
     "max_inline_tokens": 2000,
     "chars_per_token": 2.39,
@@ -57,8 +58,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "spill_preview_chars": 1200,
     "read_preflight_max_tokens": 2000,
     "read_preflight_small_limit": 100,
+    "auto_dispatch": True,
+    "auto_dispatch_threshold": 0.5,
+    "jev_mode": "auto",  # auto | on | off
+    "jev_timeout_s": 1.2,
+    "jev_url": "https://api.typesafe.ai/v1/systemone",
+    "jev_model": "jev-1.14.0",
+    "jev_env_file": "",
     "web_isolation": True,
     "model_routing": True,
+    "model_routing_disabled_runtimes": [],
     "subagent_bypass": True,
     "telemetry_enabled": True,
     "tier_models": copy.deepcopy(DEFAULT_TIER_MODELS),
@@ -74,12 +83,89 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
 }
 
+_KNOTS_INLINE_CALLS: tuple[tuple[float, float], ...] = (
+    (0.0, 10.0),
+    (0.25, 5.0),
+    (0.5, 2.0),
+    (0.75, 1.0),
+    (0.9, 1.0),
+    (1.0, 0.0),
+)
+
+_KNOTS_INLINE_TOKENS: tuple[tuple[float, float], ...] = (
+    (0.0, 12000.0),
+    (0.25, 5000.0),
+    (0.5, 2000.0),
+    (0.75, 1000.0),
+    (0.8, 800.0),
+    (0.9, 400.0),
+    (1.0, 0.0),
+)
+
+
+def _interp_knots(t: float, knots: tuple[tuple[float, float], ...]) -> float:
+    if t <= knots[0][0]:
+        return knots[0][1]
+    if t >= knots[-1][0]:
+        return knots[-1][1]
+    for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+        if x0 <= t <= x1:
+            if x1 == x0:
+                return y1
+            frac = (t - x0) / (x1 - x0)
+            return y0 + frac * (y1 - y0)
+    return knots[-1][1]
+
+
+@dataclass(frozen=True)
+class DelegationProfile:
+    """Derived bounded-inline and auto-dispatch thresholds for a 0.0-1.0 delegation level."""
+
+    delegation_level: float
+    max_inline_calls: int
+    max_inline_tokens: int
+    read_preflight_max_tokens: int
+    auto_dispatch_threshold: float
+    directive_strength: str  # "off" | "advisory" | "standard" | "imperative"
+    inline_max_output_chars: int
+
+
+def resolve_delegation_profile(
+    level: float, *, chars_per_token: float = 2.39
+) -> DelegationProfile:
+    """Map delegation_level in [0.0, 1.0] (0=inline -> 1=max delegation) to concrete caps."""
+    t = max(0.0, min(1.0, float(level)))
+    k = max(0, int(round(_interp_knots(t, _KNOTS_INLINE_CALLS))))
+    raw_s = _interp_knots(t, _KNOTS_INLINE_TOKENS)
+    s = max(0, int(round(raw_s / 100.0) * 100))
+    if t == 0.0:
+        theta = 1.01
+        strength = "off"
+    else:
+        theta = max(0.05, round(1.0 - t, 2))
+        if t < 0.5:
+            strength = "advisory"
+        elif t < 0.75:
+            strength = "standard"
+        else:
+            strength = "imperative"
+    return DelegationProfile(
+        delegation_level=round(t, 4),
+        max_inline_calls=k,
+        max_inline_tokens=s,
+        read_preflight_max_tokens=s,
+        auto_dispatch_threshold=theta,
+        directive_strength=strength,
+        inline_max_output_chars=max(0, int(round(s * max(0.5, float(chars_per_token))))),
+    )
+
 
 @dataclass
 class ThinOrchConfig:
     """Typed view over thin-orch configuration."""
 
     mode: str = "enforce"
+    delegation_level: float = 0.5
     max_inline_calls: int = 2
     max_inline_tokens: int = 2000
     chars_per_token: float = 2.39
@@ -87,8 +173,16 @@ class ThinOrchConfig:
     spill_preview_chars: int = 1200
     read_preflight_max_tokens: int = 2000
     read_preflight_small_limit: int = 100
+    auto_dispatch: bool = True
+    auto_dispatch_threshold: float = 0.5
+    jev_mode: str = "auto"
+    jev_timeout_s: float = 1.2
+    jev_url: str = "https://api.typesafe.ai/v1/systemone"
+    jev_model: str = "jev-1.14.0"
+    jev_env_file: str = ""
     web_isolation: bool = True
     model_routing: bool = True
+    model_routing_disabled_runtimes: tuple[str, ...] = ()
     subagent_bypass: bool = True
     telemetry_enabled: bool = True
     tier_models: dict[str, dict[str, str]] = field(
@@ -101,6 +195,14 @@ class ThinOrchConfig:
             runtime, DEFAULT_TIER_MODELS["claude_code"]
         )
         return rt_map.get(tier, tier)
+
+    def jev_secrets_path(self) -> Path:
+        env_override = os.environ.get("THIN_ORCH_JEV_ENV_FILE", "").strip()
+        if env_override:
+            return Path(env_override).expanduser()
+        if self.jev_env_file.strip():
+            return Path(self.jev_env_file.strip()).expanduser()
+        return home_dir() / ".secrets" / "models.env"
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -116,11 +218,13 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def load_config(path: Path | None = None) -> ThinOrchConfig:
     """Load configuration from disk merged over defaults, failing open on invalid JSON."""
     raw = copy.deepcopy(DEFAULT_CONFIG)
+    loaded_keys: set[str] = set()
     cfg_file = path or config_path()
     if cfg_file.is_file():
         try:
             loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
+                loaded_keys = set(loaded.keys())
                 raw = _deep_merge(raw, loaded)
         except Exception:
             pass
@@ -133,17 +237,56 @@ def load_config(path: Path | None = None) -> ThinOrchConfig:
     if mode not in ("enforce", "warn", "audit"):
         mode = "enforce"
 
+    try:
+        delegation_level = max(0.0, min(1.0, float(raw.get("delegation_level", 0.5))))
+    except (TypeError, ValueError):
+        delegation_level = 0.5
+    chars_per_token = max(0.5, float(raw.get("chars_per_token", 2.39)))
+    profile = resolve_delegation_profile(delegation_level, chars_per_token=chars_per_token)
+
+    def _derived_or_explicit_int(key: str, derived: int) -> int:
+        if key in loaded_keys:
+            return max(0, int(raw.get(key, derived)))
+        return derived
+
+    def _derived_or_explicit_float(key: str, derived: float) -> float:
+        if key in loaded_keys:
+            return max(0.0, float(raw.get(key, derived)))
+        return derived
+
+    jev_mode = str(raw.get("jev_mode") or "auto").strip().lower()
+    if jev_mode not in ("auto", "on", "off"):
+        jev_mode = "auto"
+
+    disabled_raw = raw.get("model_routing_disabled_runtimes") or []
+    disabled_runtimes = tuple(
+        str(r).strip().lower() for r in disabled_raw if isinstance(r, str) and r.strip()
+    )
+
     return ThinOrchConfig(
         mode=mode,
-        max_inline_calls=max(0, int(raw.get("max_inline_calls", 2))),
-        max_inline_tokens=max(1, int(raw.get("max_inline_tokens", 2000))),
-        chars_per_token=max(0.5, float(raw.get("chars_per_token", 2.39))),
+        delegation_level=profile.delegation_level,
+        max_inline_calls=_derived_or_explicit_int("max_inline_calls", profile.max_inline_calls),
+        max_inline_tokens=_derived_or_explicit_int("max_inline_tokens", profile.max_inline_tokens),
+        chars_per_token=chars_per_token,
         image_flat_tokens=max(0, int(raw.get("image_flat_tokens", 1590))),
         spill_preview_chars=max(100, int(raw.get("spill_preview_chars", 1200))),
-        read_preflight_max_tokens=max(1, int(raw.get("read_preflight_max_tokens", 2000))),
+        read_preflight_max_tokens=_derived_or_explicit_int(
+            "read_preflight_max_tokens", profile.read_preflight_max_tokens
+        ),
         read_preflight_small_limit=max(1, int(raw.get("read_preflight_small_limit", 100))),
+        auto_dispatch=bool(raw.get("auto_dispatch", True)),
+        auto_dispatch_threshold=_derived_or_explicit_float(
+            "auto_dispatch_threshold", profile.auto_dispatch_threshold
+        ),
+        jev_mode=jev_mode,
+        jev_timeout_s=max(0.1, float(raw.get("jev_timeout_s", 1.2))),
+        jev_url=str(raw.get("jev_url") or "https://api.typesafe.ai/v1/systemone"),
+        jev_model=str(raw.get("jev_model") or "jev-1.14.0"),
+        jev_env_file=str(raw.get("jev_env_file") or ""),
         web_isolation=bool(raw.get("web_isolation", True)),
         model_routing=bool(raw.get("model_routing", True)),
+        model_routing_disabled_runtimes=disabled_runtimes,
         subagent_bypass=bool(raw.get("subagent_bypass", True)),
         telemetry_enabled=bool(raw.get("telemetry_enabled", True)),
         tier_models=raw.get("tier_models") or copy.deepcopy(DEFAULT_TIER_MODELS),
@@ -159,3 +302,30 @@ def save_default_config(path: Path | None = None, *, overwrite: bool = False) ->
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
     cfg_file.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
     return cfg_file
+
+
+def save_tuned_config(level: float, path: Path | None = None) -> tuple[Path, DelegationProfile]:
+    """Persist delegation_level and its materialized thresholds into config.json."""
+    if not (0.0 <= float(level) <= 1.0):
+        raise ValueError(f"delegation_level must be between 0.0 and 1.0, got {level!r}")
+    cfg_file = path or config_path()
+    raw: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = _deep_merge(raw, loaded)
+        except Exception:
+            pass
+    chars_per_token = max(0.5, float(raw.get("chars_per_token", 2.39)))
+    profile = resolve_delegation_profile(float(level), chars_per_token=chars_per_token)
+    raw["delegation_level"] = profile.delegation_level
+    raw["max_inline_calls"] = profile.max_inline_calls
+    raw["max_inline_tokens"] = profile.max_inline_tokens
+    raw["read_preflight_max_tokens"] = profile.read_preflight_max_tokens
+    raw["auto_dispatch_threshold"] = profile.auto_dispatch_threshold
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg_file)
+    return cfg_file, profile

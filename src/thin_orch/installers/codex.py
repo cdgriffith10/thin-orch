@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 from thin_orch.core.config import home_dir
 from thin_orch.installers.common import (
     MANAGED_TOML_MARKER,
     backup_file,
+    is_managed_hook_command,
     merge_hook_events,
     remove_sentinel_block,
     resolve_thin_orch_cmd,
@@ -155,11 +162,86 @@ class CodexInstaller:
     def status(self) -> dict[str, Any]:
         cdir = self.codex_dir()
         hooks_path = cdir / "hooks.json"
+        config_toml = cdir / "config.toml"
+        required_events = ("PreToolUse", "PostToolUse", "UserPromptSubmit")
+        registered_events: list[str] = []
         hooks_ok = False
         if hooks_path.is_file():
             try:
-                txt = hooks_path.read_text(encoding="utf-8")
-                hooks_ok = "thin-orch hook" in txt or "thin_orch.cli hook" in txt
+                doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+                hooks_map = doc.get("hooks") if isinstance(doc, dict) else None
+                if isinstance(hooks_map, dict):
+                    for ev in required_events:
+                        groups = hooks_map.get(ev)
+                        if not isinstance(groups, list):
+                            continue
+                        found = False
+                        for grp in groups:
+                            if not isinstance(grp, dict):
+                                continue
+                            items = grp.get("hooks")
+                            if isinstance(items, list) and any(
+                                isinstance(it, dict) and is_managed_hook_command(str(it.get("command") or ""))
+                                for it in items
+                            ):
+                                found = True
+                                break
+                            if is_managed_hook_command(str(grp.get("command") or "")):
+                                found = True
+                                break
+                        if found:
+                            registered_events.append(ev)
+                    hooks_ok = len(registered_events) == len(required_events)
             except Exception:
                 hooks_ok = False
-        return {"runtime": self.runtime, "installed": hooks_ok, "path": str(hooks_path)}
+
+        codex_hooks = _read_codex_hooks_feature(config_toml)
+        return {
+            "runtime": self.runtime,
+            "installed": hooks_ok,
+            "path": str(hooks_path),
+            "hooks_registered": hooks_ok,
+            "registered_events": registered_events,
+            "config_path": str(config_toml),
+            "codex_hooks": codex_hooks,
+        }
+
+
+_SECTION_HDR_RX = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+_CODEX_HOOKS_KV_RX = re.compile(r"^\s*codex_hooks\s*=\s*(true|false)\s*(?:#.*)?$")
+
+
+def _read_codex_hooks_feature(config_toml: Path) -> bool | None:
+    """Check ~/.codex/config.toml [features] for codex_hooks = true.
+
+    Returns True/False when config.toml exists, or None when config.toml is absent.
+    """
+    if not config_toml.is_file():
+        return None
+    try:
+        txt = config_toml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(txt)
+            if isinstance(parsed, dict):
+                features = parsed.get("features")
+                if isinstance(features, dict):
+                    return features.get("codex_hooks") is True
+                return False
+        except Exception:
+            pass
+
+    in_features = False
+    for line in txt.splitlines():
+        sec = _SECTION_HDR_RX.match(line)
+        if sec:
+            in_features = sec.group(1).strip() == "features"
+            continue
+        if in_features:
+            kv = _CODEX_HOOKS_KV_RX.match(line)
+            if kv:
+                return kv.group(1) == "true"
+    return False

@@ -182,3 +182,11 @@ class ClaudeCodeAdapter(BaseAdapter):
                 "additionalContext": notice,
             }
         }
+
+    def format_user_prompt_context(self, context: str) -> dict[str, Any]:
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": context,
+            }
+        }

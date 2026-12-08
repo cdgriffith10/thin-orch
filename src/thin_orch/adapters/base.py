@@ -6,6 +6,7 @@ import sys
 from typing import Any
 
 from thin_orch.core.config import ThinOrchConfig, load_config
+from thin_orch.core.dispatcher import dispatch_prompt
 from thin_orch.core.estimator import estimate_tokens
 from thin_orch.core.policy import (
     SUBAGENT_DISPATCH_TOOLS,
@@ -125,6 +126,9 @@ class BaseAdapter:
     def format_post_warn(self, notice: str) -> dict[str, Any]:
         return {}
 
+    def format_user_prompt_context(self, context: str) -> dict[str, Any]:
+        return {}
+
     # --- Event handlers ---
     def handle_user_prompt_submit(
         self, payload: dict[str, Any], cfg: ThinOrchConfig
@@ -150,6 +154,34 @@ class BaseAdapter:
                 data={"reset_calls": prev_calls, "reset_tokens": prev_tokens},
                 cfg=cfg,
             )
+
+            try:
+                plan = dispatch_prompt(
+                    prompt,
+                    runtime=self.runtime,
+                    cfg=cfg,
+                    is_subagent=is_sub,
+                    last_dispatched_prompt_hash=str(st_before.get("last_dispatched_prompt_hash") or ""),
+                )
+            except Exception:
+                plan = None
+
+            if plan is not None and plan.directive:
+                update_state(skey, lambda s: s.__setitem__("last_dispatched_prompt_hash", plan.prompt_hash))
+                emit_event(
+                    "auto_dispatch",
+                    runtime=self.runtime,
+                    session_id=skey,
+                    data={
+                        "delegation_level": cfg.delegation_level,
+                        "source": plan.source,
+                        "latency_ms": plan.latency_ms,
+                        "task_count": len(plan.tasks),
+                        "roles": [t.role for t in plan.tasks],
+                    },
+                    cfg=cfg,
+                )
+                return self.format_user_prompt_context(plan.directive)
         return {}
 
     def handle_pre_tool_use(

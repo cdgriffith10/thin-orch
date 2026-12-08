@@ -300,7 +300,9 @@ def evaluate_subagent_routing(
     denied_hashes: list[str],
 ) -> tuple[PolicyDecision, str | None]:
     """P4: Evaluate 3-tier subagent model routing. Returns (decision, hash_to_record_if_deny)."""
-    if not cfg.model_routing:
+    rt_norm = (runtime or "").strip().lower()
+    disabled = {r.strip().lower() for r in cfg.model_routing_disabled_runtimes}
+    if not cfg.model_routing or rt_norm in disabled or (rt_norm == "claude" and "claude_code" in disabled):
         return PolicyDecision(action="allow"), None
 
     req_tier, grill_locked = required_tier_for_subagent(role_or_type, prompt)

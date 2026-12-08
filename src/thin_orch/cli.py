@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -15,7 +16,15 @@ from thin_orch.adapters import get_adapter
 from thin_orch.audit.parsers import load_sessions
 from thin_orch.audit.replay import run_audit
 from thin_orch.audit.report import format_json, format_markdown
-from thin_orch.core.config import DEFAULT_CONFIG, config_path, data_dir, load_config, save_default_config
+from thin_orch.core.config import (
+    DEFAULT_CONFIG,
+    config_path,
+    data_dir,
+    load_config,
+    resolve_delegation_profile,
+    save_default_config,
+    save_tuned_config,
+)
 from thin_orch.core.telemetry import telemetry_path
 from thin_orch.installers import get_installers
 
@@ -110,8 +119,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "data_dir_writable": writable,
         "telemetry_path": str(telemetry_path()),
         "mode": cfg.mode,
+        "delegation_level": cfg.delegation_level,
         "max_inline_calls": cfg.max_inline_calls,
         "max_inline_tokens": cfg.max_inline_tokens,
+        "auto_dispatch": cfg.auto_dispatch,
+        "auto_dispatch_threshold": cfg.auto_dispatch_threshold,
+        "jev_mode": cfg.jev_mode,
+        "model_routing_disabled_runtimes": list(cfg.model_routing_disabled_runtimes),
         "chars_per_token": cfg.chars_per_token,
         "image_flat_tokens": cfg.image_flat_tokens,
         "runtimes": runtimes,
@@ -119,13 +133,27 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
+        disabled_str = ", ".join(cfg.model_routing_disabled_runtimes) or "none"
         print(f"thin-orch v{__version__} (Python {report['python']})")
-        print(f"  mode: {cfg.mode} | k <= {cfg.max_inline_calls} | S <= {cfg.max_inline_tokens} tok")
+        print(
+            f"  mode: {cfg.mode} | delegation_level={cfg.delegation_level:g} | "
+            f"k <= {cfg.max_inline_calls} | S <= {cfg.max_inline_tokens} tok"
+        )
+        print(
+            f"  auto_dispatch={cfg.auto_dispatch} | auto_dispatch_threshold={cfg.auto_dispatch_threshold:g} | "
+            f"jev_mode={cfg.jev_mode}"
+        )
+        print(f"  model_routing_disabled_runtimes: {disabled_str}")
         print(f"  estimator: {cfg.chars_per_token} chars/tok | image={cfg.image_flat_tokens} tok")
         print(f"  config: {report['config_path']} (exists={report['config_exists']})")
         print(f"  data_dir: {report['data_dir']} (writable={writable})")
         for rt in runtimes:
-            print(f"  runtime[{rt['runtime']}]: installed={rt['installed']} ({rt['path']})")
+            extra = ""
+            if "codex_hooks" in rt:
+                ch = rt["codex_hooks"]
+                ch_label = "enabled" if ch is True else ("missing_config" if ch is None else "disabled")
+                extra = f" | codex_hooks={ch_label}"
+            print(f"  runtime[{rt['runtime']}]: installed={rt['installed']}{extra} ({rt['path']})")
     runtime_ok = True if not args.runtime else all(bool(rt.get("installed")) for rt in runtimes)
     return 0 if (report["python_ok"] and writable and runtime_ok) else 1
 
@@ -143,8 +171,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
     runtimes = [inst.status() for inst in get_installers(["all"])]
     payload = {
         "mode": cfg.mode,
+        "delegation_level": cfg.delegation_level,
         "max_inline_calls": cfg.max_inline_calls,
         "max_inline_tokens": cfg.max_inline_tokens,
+        "auto_dispatch": cfg.auto_dispatch,
+        "auto_dispatch_threshold": cfg.auto_dispatch_threshold,
+        "jev_mode": cfg.jev_mode,
+        "model_routing_disabled_runtimes": list(cfg.model_routing_disabled_runtimes),
         "telemetry_events": events,
         "telemetry_path": str(tpath),
         "runtimes": runtimes,
@@ -152,9 +185,88 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(f"mode={cfg.mode} k<={cfg.max_inline_calls} S<={cfg.max_inline_tokens} events={events}")
+        disabled_str = ", ".join(cfg.model_routing_disabled_runtimes) or "none"
+        print(
+            f"mode={cfg.mode} delegation_level={cfg.delegation_level:g} "
+            f"k<={cfg.max_inline_calls} S<={cfg.max_inline_tokens} "
+            f"auto_dispatch_threshold={cfg.auto_dispatch_threshold:g} "
+            f"jev_mode={cfg.jev_mode} events={events}"
+        )
+        print(f"  model_routing_disabled_runtimes={disabled_str}")
         for rt in runtimes:
-            print(f"  {rt['runtime']}: {'installed' if rt['installed'] else 'not installed'}")
+            extra = ""
+            if "codex_hooks" in rt:
+                ch = rt["codex_hooks"]
+                ch_label = "enabled" if ch is True else ("missing_config" if ch is None else "disabled")
+                extra = f" (codex_hooks={ch_label})"
+            print(f"  {rt['runtime']}: {'installed' if rt['installed'] else 'not installed'}{extra}")
+    return 0
+
+
+_POLARITY_NOTE = "0.0 = fewer agents / stay inline -> 1.0 = maximum delegation (default 0.5)"
+
+
+def _cmd_tune(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    saved = False
+    cpath = config_path()
+    if args.level is not None and not args.show:
+        val = float(args.level)
+        if not (math.isfinite(val) and 0.0 <= val <= 1.0):
+            print(
+                f"thin-orch tune: level must be between 0.0 and 1.0, got {args.level!r}",
+                file=sys.stderr,
+            )
+            return 2
+        cpath, profile = save_tuned_config(val)
+        cfg = load_config(cpath)
+        saved = True
+    else:
+        if args.level is not None:
+            val = float(args.level)
+            if not (math.isfinite(val) and 0.0 <= val <= 1.0):
+                print(
+                    f"thin-orch tune: level must be between 0.0 and 1.0, got {args.level!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            profile = resolve_delegation_profile(val, chars_per_token=cfg.chars_per_token)
+        else:
+            profile = resolve_delegation_profile(
+                cfg.delegation_level, chars_per_token=cfg.chars_per_token
+            )
+
+    payload = {
+        "saved": saved,
+        "config_path": str(cpath),
+        "delegation_level": profile.delegation_level,
+        "k": profile.max_inline_calls,
+        "S": profile.max_inline_tokens,
+        "max_inline_calls": profile.max_inline_calls,
+        "max_inline_tokens": profile.max_inline_tokens,
+        "read_preflight_max_tokens": profile.read_preflight_max_tokens,
+        "auto_dispatch_threshold": profile.auto_dispatch_threshold,
+        "directive_strength": profile.directive_strength,
+        "inline_max_output_chars": profile.inline_max_output_chars,
+        "polarity": _POLARITY_NOTE,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        prefix = "saved" if saved else "current"
+        print(f"thin-orch tune ({prefix}): delegation_level={profile.delegation_level:g}")
+        print(
+            f"  k={profile.max_inline_calls} | S={profile.max_inline_tokens} tok | "
+            f"auto_dispatch_threshold={profile.auto_dispatch_threshold:g} | "
+            f"directive_strength={profile.directive_strength}"
+        )
+        print(
+            f"  read_preflight_max_tokens={profile.read_preflight_max_tokens} | "
+            f"inline_max_output_chars={profile.inline_max_output_chars}"
+        )
+        print(f"  polarity: {_POLARITY_NOTE}")
+        if saved:
+            print(f"  config: {cpath}")
     return 0
 
 
@@ -254,6 +366,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show active policy thresholds and runtime installation status.")
     p_st.add_argument("--json", action="store_true", help="Output JSON.")
     p_st.set_defaults(func=_cmd_status)
+
+    p_tune = sub.add_parser(
+        "tune",
+        help="Tune delegation level in [0.0, 1.0] (0.0=inline -> 1.0=max delegation).",
+    )
+    p_tune.add_argument(
+        "level",
+        nargs="?",
+        type=float,
+        default=None,
+        help="Delegation level in [0.0, 1.0] (0.0 = fewer agents / stay inline, 1.0 = maximum delegation).",
+    )
+    p_tune.add_argument("--show", action="store_true", help="Show resolved profile without saving.")
+    p_tune.add_argument("--json", action="store_true", help="Output JSON.")
+    p_tune.set_defaults(func=_cmd_tune)
 
     p_aud = sub.add_parser("audit", help="Run offline 3-engine counterfactual replay over session logs.")
     p_aud.add_argument(

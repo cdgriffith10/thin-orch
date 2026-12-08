@@ -62,9 +62,41 @@ python3 install.py                  # installs Antigravity, Claude Code, and Cod
 ./bin/thin-orch doctor
 ./bin/thin-orch status
 
+# Tune delegation aggressiveness (0.0 = fewer agents / stay inline -> 1.0 = maximum delegation):
+./bin/thin-orch tune --show
+./bin/thin-orch tune 0.8
+
 # Remove only thin-orch entries (preserves all existing user hooks & config):
 ./bin/thin-orch uninstall
 ```
+
+---
+
+## Delegation Tuner (`thin-orch tune`)
+
+`thin-orch tune <0.0-1.0>` maps a single scalar `delegation_level` to inline caps (`k`, `S`), `read_preflight_max_tokens`, `auto_dispatch_threshold` (`theta`), and directive strength while preserving existing keys in `config.json`:
+
+- **Polarity:** `0.0` = fewer agents / stay inline → `1.0` = maximum delegation (**default `0.5`**).
+- Use `--show` to inspect the active or previewed profile without writing, and `--json` for machine-readable output.
+
+| `delegation_level` | `max_inline_calls` (`k`) | `max_inline_tokens` (`S`) | `auto_dispatch_threshold` | `directive_strength` |
+| ---: | ---: | ---: | ---: | --- |
+| `0.0` | `10` | `12000` | `1.01` (off) | `off` |
+| `0.25` | `5` | `5000` | `0.75` | `advisory` |
+| `0.5` (default) | `2` | `2000` | `0.50` | `standard` |
+| `0.75` | `1` | `1000` | `0.25` | `imperative` |
+| `0.8` | `1` | `800` | `0.20` | `imperative` |
+| `0.9` | `1` | `400` | `0.10` | `imperative` |
+| `1.0` | `0` | `0` | `0.05` | `imperative` |
+
+---
+
+## Fast Turn-Entry Auto-Dispatcher (`UserPromptSubmit`)
+
+On every main-session prompt, `UserPromptSubmit` runs a fail-open 2-stage router before emitting a compact `<= 800`-char dispatch directive:
+
+1. **Stage 0 (Deterministic `<1ms`):** Skips subagents, `delegation_level <= 0.0`, slash commands, short acknowledgments, and duplicate prompt hashes; splits multi-task prompts (`<= 5` tasks) while protecting fenced/inline code; prepends a `scout` triage task for unstructured prompts `> 1,500` chars; fast-routes web signals (`finder`) and pure lookups (`recon`).
+2. **Stage 1 (Parallel Jev + Heuristic Fallback):** Qualified tasks (`score >= auto_dispatch_threshold`) route in parallel through Jev when `jev_mode` is `auto`/`on` and `TYPESAFE_API_KEY` is present (and no secret pattern is detected), falling back cleanly on timeout/error to the `<1ms` deterministic heuristic classifier.
 
 ---
 
@@ -88,18 +120,31 @@ Config lives at `~/.config/thin-orch/config.json` (or `$THIN_ORCH_HOME/config.js
 | Key | Default | Description |
 | --- | --- | --- |
 | `mode` | `"enforce"` | `"enforce"` (deny-once + spill), `"warn"` (nudge + spill), or `"audit"` (passive telemetry) |
+| `delegation_level` | `0.5` | Tuner scalar (`0.0` = fewer agents / stay inline → `1.0` = maximum delegation) |
 | `max_inline_calls` | `2` | Max inline tool calls per run before delegation gate |
 | `max_inline_tokens` | `2000` | Max cumulative inline tokens per run before delegation gate / spill |
 | `chars_per_token` | `2.39` | Calibrated code/JSON/shell density |
 | `image_flat_tokens` | `1590` | Flat token estimate per image block / PNG data URI |
 | `spill_preview_chars` | `1200` | Preview length included with spill path |
+| `read_preflight_max_tokens` | `2000` | Pre-flight `Read` token cap before delegating or slicing |
+| `read_preflight_small_limit` | `100` | Max `limit` lines exempt from full-file `Read` pre-flight check |
+| `auto_dispatch` | `true` | Enable `UserPromptSubmit` multi-task subagent auto-dispatcher |
+| `auto_dispatch_threshold` | `0.5` | Minimum Stage 0 task score (`c_i`) required to trigger auto-dispatch |
+| `jev_mode` | `"auto"` | Stage 1 Jev router mode: `"auto"`, `"on"`, or `"off"` |
+| `jev_timeout_s` | `1.2` | Per-task Stage 1 Jev HTTP timeout in seconds before fail-open fallback |
+| `jev_url` | `"https://api.typesafe.ai/v1/systemone"` | Jev classification endpoint URL |
+| `jev_model` | `"jev-1.14.0"` | Jev model identifier |
+| `jev_env_file` | `""` | Optional env file containing `TYPESAFE_API_KEY` (defaults to `~/.secrets/models.env`) |
 | `web_isolation` | `true` | Restrict web search/fetch and external `curl`/`wget` to `finder` |
 | `model_routing` | `true` | Enforce 3-tier subagent routing and downgrade guards |
+| `model_routing_disabled_runtimes` | `[]` | List of runtimes where `model_routing` is disabled (e.g. `["claude_code"]`) |
 | `subagent_bypass` | `true` | Exempt subagents from Main's `k <= 2, S <= 2000` gate |
 
 Environment overrides:
 - `THIN_ORCH_HOME`: custom state/telemetry/config directory (defaults to `~/.local/share/thin-orch`)
+- `THIN_ORCH_CONFIG`: custom path to `config.json`
 - `THIN_ORCH_MODE`: overrides `mode` (`enforce`, `warn`, `audit`)
+- `THIN_ORCH_JEV_ENV_FILE`: overrides `jev_env_file` for `TYPESAFE_API_KEY` lookup
 
 ---
 
