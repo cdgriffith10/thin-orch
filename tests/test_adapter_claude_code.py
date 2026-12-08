@@ -67,13 +67,13 @@ class TestClaudeCodeAdapter(unittest.TestCase):
         )
         self.assertEqual(res_retry, {})
 
-        # Large image file allowed (vision tokens = 1590 <= 2000)
+        # Large image file allowed on fresh session (vision tokens = 1590 <= 2000)
         png = Path(self._tmp.name) / "shot.png"
         png.write_bytes(b"\x89PNG" + b"0" * 50_000)
         res_img = self.adapter.handle_payload(
             {
                 "hook_event_name": "PreToolUse",
-                "session_id": "cc-1",
+                "session_id": "cc-1-img",
                 "tool_name": "Read",
                 "tool_input": {"file_path": str(png)},
             }

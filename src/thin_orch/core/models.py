@@ -1,6 +1,7 @@
 """Verified pricing tables, tier mappings, and 3-engine token lifetime cost math."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 # Empirical Main-session constants from 131-session / 40,053-call telemetry audit.
@@ -102,21 +103,39 @@ PRICING_CATALOG: dict[str, ModelPricing] = {
     "opus": OPUS_5_5,
     "opus-5.5": OPUS_5_5,
     "claude-opus": OPUS_5_5,
+    "claude-opus-4-6": OPUS_5_5,
+    "claude-opus-4-5": OPUS_5_5,
     "inherit": OPUS_5_5,
     "pro": OPUS_5_5,
+    "gemini-2.5-pro": OPUS_5_5,
+    "gpt-5": OPUS_5_5,
+    "gpt-5.4": OPUS_5_5,
+    "o3": OPUS_5_5,
     "gpt-5.6-terra": OPUS_5_5,
     "sonnet": SONNET_5_5,
     "sonnet-5.5": SONNET_5_5,
     "claude-sonnet": SONNET_5_5,
+    "claude-sonnet-4-6": SONNET_5_5,
+    "claude-sonnet-4-5": SONNET_5_5,
     "flash": SONNET_5_5,
+    "gemini-2.5-flash": SONNET_5_5,
+    "gpt-5.3-codex": SONNET_5_5,
+    "gpt-4.1": SONNET_5_5,
+    "gpt-4o": SONNET_5_5,
     "gpt-5.6-sol": SONNET_5_5,
     "haiku": HAIKU_5_5,
     "haiku-5-5": HAIKU_5_5,
     "haiku-5.5": HAIKU_5_5,
     "claude-haiku": HAIKU_5_5,
+    "claude-haiku-4-5": HAIKU_5_5,
     "flash_lite": HAIKU_5_5,
     "flash-lite": HAIKU_5_5,
+    "gemini-2.5-flash-lite": HAIKU_5_5,
     "gpt-5.4-mini": HAIKU_5_5,
+    "gpt-5-mini": HAIKU_5_5,
+    "gpt-4.1-mini": HAIKU_5_5,
+    "gpt-4.1-nano": HAIKU_5_5,
+    "o4-mini": HAIKU_5_5,
 }
 
 TIER_RANK: dict[str, int] = {"fast": 1, "mid": 2, "high": 3}
@@ -125,22 +144,49 @@ MODEL_TIER_ALIASES: dict[str, str] = {
     "haiku": "fast",
     "haiku-5-5": "fast",
     "haiku-5.5": "fast",
+    "claude-haiku-4-5": "fast",
     "flash_lite": "fast",
     "flash-lite": "fast",
+    "gemini-2.5-flash-lite": "fast",
     "gpt-5.4-mini": "fast",
+    "gpt-5-mini": "fast",
+    "gpt-4.1-mini": "fast",
+    "gpt-4.1-nano": "fast",
+    "gpt-4o-mini": "fast",
+    "o4-mini": "fast",
     "mini": "fast",
+    "nano": "fast",
     "sonnet": "mid",
     "sonnet-5.5": "mid",
+    "claude-sonnet-4-6": "mid",
+    "claude-sonnet-4-5": "mid",
     "flash": "mid",
+    "gemini-2.5-flash": "mid",
+    "gpt-5.3-codex": "mid",
+    "gpt-4.1": "mid",
+    "gpt-4o": "mid",
     "gpt-5.6-sol": "mid",
     "opus": "high",
     "opus-5.5": "high",
+    "claude-opus-4-6": "high",
+    "claude-opus-4-5": "high",
     "fable": "high",
     "fable-5.2": "high",
     "inherit": "high",
     "pro": "high",
+    "gemini-2.5-pro": "high",
+    "gpt-5": "high",
+    "gpt-5.4": "high",
+    "o3": "high",
     "gpt-5.6-terra": "high",
 }
+
+_TIER_PATTERN_RULES: tuple[tuple[re.Pattern[str], str, ModelPricing], ...] = (
+    (re.compile(r"(?<![a-z0-9])(?:haiku|flash[-_]?lite|mini|nano)(?![a-z0-9])", re.IGNORECASE), "fast", HAIKU_5_5),
+    (re.compile(r"(?<![a-z0-9])(?:sonnet|flash|codex|sol|gpt-4\.1|gpt-4o)(?![a-z0-9])", re.IGNORECASE), "mid", SONNET_5_5),
+    (re.compile(r"(?<![a-z0-9])fable(?![a-z0-9])", re.IGNORECASE), "high", FABLE_5_2),
+    (re.compile(r"(?<![a-z0-9])(?:opus|terra|inherit|pro|gpt-5(?:\.\d+)?|o3)(?![a-z0-9])", re.IGNORECASE), "high", OPUS_5_5),
+)
 
 
 def resolve_pricing(model_name: str | None) -> ModelPricing:
@@ -150,20 +196,8 @@ def resolve_pricing(model_name: str | None) -> ModelPricing:
         return OPUS_5_5
     if raw in PRICING_CATALOG:
         return PRICING_CATALOG[raw]
-    for needle, spec in (
-        ("fable", FABLE_5_2),
-        ("haiku", HAIKU_5_5),
-        ("flash_lite", HAIKU_5_5),
-        ("flash-lite", HAIKU_5_5),
-        ("5.4-mini", HAIKU_5_5),
-        ("sonnet", SONNET_5_5),
-        ("flash", SONNET_5_5),
-        ("5.6-sol", SONNET_5_5),
-        ("opus", OPUS_5_5),
-        ("5.6-terra", OPUS_5_5),
-        ("inherit", OPUS_5_5),
-    ):
-        if needle in raw:
+    for rx, _tier, spec in _TIER_PATTERN_RULES:
+        if rx.search(raw):
             return spec
     return OPUS_5_5
 
@@ -175,21 +209,8 @@ def infer_model_tier(model_name: str | None) -> str | None:
         return None
     if raw in MODEL_TIER_ALIASES:
         return MODEL_TIER_ALIASES[raw]
-    for needle, tier in (
-        ("haiku", "fast"),
-        ("flash_lite", "fast"),
-        ("flash-lite", "fast"),
-        ("mini", "fast"),
-        ("sonnet", "mid"),
-        ("flash", "mid"),
-        ("sol", "mid"),
-        ("opus", "high"),
-        ("fable", "high"),
-        ("terra", "high"),
-        ("inherit", "high"),
-        ("pro", "high"),
-    ):
-        if needle in raw:
+    for rx, tier, _spec in _TIER_PATTERN_RULES:
+        if rx.search(raw):
             return tier
     return None
 

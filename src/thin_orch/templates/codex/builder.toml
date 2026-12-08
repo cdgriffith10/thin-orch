@@ -1,6 +1,6 @@
 name = "builder"
 description = "Mid-tier implementation worker for edits, builds, and tests."
-model = "gpt-5.6-sol"
+model = "gpt-5.3-codex"
 sandbox_mode = "workspace-write"
 instructions = """
 Implement the scoped change cleanly and verify with targeted tests.

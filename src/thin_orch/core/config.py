@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,8 +46,15 @@ def config_path() -> Path:
 DEFAULT_TIER_MODELS: dict[str, dict[str, str]] = {
     "antigravity": {"fast": "flash_lite", "mid": "flash", "high": "inherit"},
     "claude_code": {"fast": "haiku", "mid": "sonnet", "high": "opus"},
-    "codex": {"fast": "gpt-5.4-mini", "mid": "gpt-5.6-sol", "high": "gpt-5.6-terra"},
+    "codex": {"fast": "gpt-5.4-mini", "mid": "gpt-5.3-codex", "high": "gpt-5.4"},
 }
+
+DERIVED_DELEGATION_KEYS: tuple[str, ...] = (
+    "max_inline_calls",
+    "max_inline_tokens",
+    "read_preflight_max_tokens",
+    "auto_dispatch_threshold",
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "enforce",  # enforce | warn | audit
@@ -70,6 +78,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_routing_disabled_runtimes": [],
     "subagent_bypass": True,
     "telemetry_enabled": True,
+    "grill_enabled": True,
+    "daily_log_enabled": False,
+    "daily_log_model": "claude-haiku-5-5",
+    "daily_log_append_command": "",
+    "daily_log_vault_name": "",
+    "daily_log_enabled_runtimes": [],
+    "allowed_roles": [],
     "tier_models": copy.deepcopy(DEFAULT_TIER_MODELS),
     "exempt_files": [
         "GOAL.md",
@@ -185,6 +200,13 @@ class ThinOrchConfig:
     model_routing_disabled_runtimes: tuple[str, ...] = ()
     subagent_bypass: bool = True
     telemetry_enabled: bool = True
+    grill_enabled: bool = True
+    daily_log_enabled: bool = False
+    daily_log_model: str = "claude-haiku-5-5"
+    daily_log_append_command: str = ""
+    daily_log_vault_name: str = ""
+    daily_log_enabled_runtimes: tuple[str, ...] = ()
+    allowed_roles: tuple[str, ...] = ()
     tier_models: dict[str, dict[str, str]] = field(
         default_factory=lambda: copy.deepcopy(DEFAULT_TIER_MODELS)
     )
@@ -196,13 +218,13 @@ class ThinOrchConfig:
         )
         return rt_map.get(tier, tier)
 
-    def jev_secrets_path(self) -> Path:
+    def jev_secrets_path(self) -> Path | None:
         env_override = os.environ.get("THIN_ORCH_JEV_ENV_FILE", "").strip()
         if env_override:
             return Path(env_override).expanduser()
         if self.jev_env_file.strip():
             return Path(self.jev_env_file.strip()).expanduser()
-        return home_dir() / ".secrets" / "models.env"
+        return None
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -262,6 +284,14 @@ def load_config(path: Path | None = None) -> ThinOrchConfig:
     disabled_runtimes = tuple(
         str(r).strip().lower() for r in disabled_raw if isinstance(r, str) and r.strip()
     )
+    allowed_raw = raw.get("allowed_roles") or []
+    allowed_roles = tuple(
+        str(r).strip().lower() for r in allowed_raw if isinstance(r, str) and r.strip()
+    )
+    daily_log_runtimes_raw = raw.get("daily_log_enabled_runtimes") or []
+    daily_log_enabled_runtimes = tuple(
+        str(r).strip().lower() for r in daily_log_runtimes_raw if isinstance(r, str) and r.strip()
+    )
 
     return ThinOrchConfig(
         mode=mode,
@@ -289,41 +319,76 @@ def load_config(path: Path | None = None) -> ThinOrchConfig:
         model_routing_disabled_runtimes=disabled_runtimes,
         subagent_bypass=bool(raw.get("subagent_bypass", True)),
         telemetry_enabled=bool(raw.get("telemetry_enabled", True)),
+        grill_enabled=bool(raw.get("grill_enabled", True)),
+        daily_log_enabled=bool(raw.get("daily_log_enabled", False)),
+        daily_log_model=str(raw.get("daily_log_model") or "claude-haiku-5-5"),
+        daily_log_append_command=str(raw.get("daily_log_append_command") or ""),
+        daily_log_vault_name=str(raw.get("daily_log_vault_name") or ""),
+        daily_log_enabled_runtimes=daily_log_enabled_runtimes,
+        allowed_roles=allowed_roles,
         tier_models=raw.get("tier_models") or copy.deepcopy(DEFAULT_TIER_MODELS),
         exempt_files=tuple(raw.get("exempt_files") or DEFAULT_CONFIG["exempt_files"]),
     )
 
 
 def save_default_config(path: Path | None = None, *, overwrite: bool = False) -> Path:
-    """Write default config.json if missing (or when overwrite=True)."""
+    """Write default config.json if missing (or when overwrite=True) without locking derived keys."""
     cfg_file = path or config_path()
     if cfg_file.exists() and not overwrite:
         return cfg_file
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg_file.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+    to_write = {
+        k: v for k, v in copy.deepcopy(DEFAULT_CONFIG).items() if k not in DERIVED_DELEGATION_KEYS
+    }
+    cfg_file.write_text(json.dumps(to_write, indent=2) + "\n", encoding="utf-8")
     return cfg_file
 
 
 def save_tuned_config(level: float, path: Path | None = None) -> tuple[Path, DelegationProfile]:
-    """Persist delegation_level and its materialized thresholds into config.json."""
-    if not (0.0 <= float(level) <= 1.0):
+    """Persist delegation_level into config.json without materializing or clobbering derived keys."""
+    try:
+        lvl = float(level)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"delegation_level must be between 0.0 and 1.0, got {level!r}") from exc
+    if math.isnan(lvl) or not (0.0 <= lvl <= 1.0):
         raise ValueError(f"delegation_level must be between 0.0 and 1.0, got {level!r}")
+
     cfg_file = path or config_path()
-    raw: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+    raw: dict[str, Any] = {}
     if cfg_file.is_file():
         try:
             loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                raw = _deep_merge(raw, loaded)
+                raw = loaded
         except Exception:
             pass
-    chars_per_token = max(0.5, float(raw.get("chars_per_token", 2.39)))
-    profile = resolve_delegation_profile(float(level), chars_per_token=chars_per_token)
+
+    try:
+        chars_per_token = max(0.5, float(raw.get("chars_per_token", DEFAULT_CONFIG["chars_per_token"])))
+    except (TypeError, ValueError):
+        chars_per_token = float(DEFAULT_CONFIG["chars_per_token"])
+
+    # Drop stale materialized defaults from prior configs while preserving explicit user overrides.
+    if any(k in raw for k in DERIVED_DELEGATION_KEYS):
+        try:
+            prev_level = float(raw.get("delegation_level", DEFAULT_CONFIG["delegation_level"]))
+            if math.isnan(prev_level):
+                prev_level = float(DEFAULT_CONFIG["delegation_level"])
+        except (TypeError, ValueError):
+            prev_level = float(DEFAULT_CONFIG["delegation_level"])
+        prev_profile = resolve_delegation_profile(prev_level, chars_per_token=chars_per_token)
+        for k in DERIVED_DELEGATION_KEYS:
+            if k in raw:
+                prev_val = getattr(prev_profile, k)
+                try:
+                    is_stale_default = float(raw[k]) == float(prev_val)
+                except (TypeError, ValueError):
+                    is_stale_default = False
+                if is_stale_default:
+                    raw.pop(k, None)
+
+    profile = resolve_delegation_profile(lvl, chars_per_token=chars_per_token)
     raw["delegation_level"] = profile.delegation_level
-    raw["max_inline_calls"] = profile.max_inline_calls
-    raw["max_inline_tokens"] = profile.max_inline_tokens
-    raw["read_preflight_max_tokens"] = profile.read_preflight_max_tokens
-    raw["auto_dispatch_threshold"] = profile.auto_dispatch_threshold
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfg_file.with_suffix(".tmp")
     tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")

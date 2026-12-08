@@ -113,9 +113,13 @@ class TestTunerAndConfig(unittest.TestCase):
         self.assertEqual(persisted["model_routing_disabled_runtimes"], ["claude_code"])
         self.assertEqual(persisted["custom_user_key"], {"nested": True})
         self.assertEqual(persisted["delegation_level"], 0.8)
-        self.assertEqual(persisted["max_inline_calls"], 1)
-        self.assertEqual(persisted["max_inline_tokens"], 800)
-        self.assertEqual(persisted["auto_dispatch_threshold"], 0.2)
+        # Derived keys are NOT materialized so subsequent tune calls stay dynamic
+        for derived_key in ("max_inline_calls", "max_inline_tokens", "read_preflight_max_tokens", "auto_dispatch_threshold"):
+            self.assertNotIn(derived_key, persisted)
+        loaded = load_config(cpath)
+        self.assertEqual(loaded.max_inline_calls, 1)
+        self.assertEqual(loaded.max_inline_tokens, 800)
+        self.assertAlmostEqual(loaded.auto_dispatch_threshold, 0.2)
 
     def test_cli_tune_show_and_invalid_bounds(self) -> None:
         # tune 0.8 persists config and prints derived thresholds + polarity
@@ -178,7 +182,10 @@ class TestCodexStatusAndDoctor(unittest.TestCase):
         st_missing = inst.status()
         self.assertTrue(st_missing["installed"])
         self.assertTrue(st_missing["hooks_registered"])
-        self.assertEqual(st_missing["registered_events"], ["PreToolUse", "PostToolUse", "UserPromptSubmit"])
+        self.assertEqual(
+            st_missing["registered_events"],
+            ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"],
+        )
         self.assertIsNone(st_missing["codex_hooks"])
 
         # [features] codex_hooks = true detected via tomllib and regex fallback
@@ -373,9 +380,23 @@ class TestDispatcherAndAdapters(unittest.TestCase):
         )
         self.assertIsNotNone(plan)
         assert plan is not None
-        self.assertEqual(plan.tasks[0].role, "scout")
+        self.assertEqual(plan.tasks[0].role, "recon")
         self.assertEqual(plan.tasks[0].model, "haiku")
         self.assertEqual(plan.tasks[0].source, "stage0")
+
+        # When scout is explicitly enabled in allowed_roles, triage uses scout
+        plan_scout = dispatch_prompt(
+            long_prompt,
+            runtime="claude_code",
+            cfg=ThinOrchConfig(
+                delegation_level=0.8,
+                auto_dispatch_threshold=0.2,
+                jev_mode="off",
+                allowed_roles=("scout",),
+            ),
+        )
+        assert plan_scout is not None
+        self.assertEqual(plan_scout.tasks[0].role, "scout")
 
     def test_parallel_jev_mock_and_timeout_fail_open_fallback(self) -> None:
         cfg = ThinOrchConfig(
@@ -485,17 +506,23 @@ class TestDispatcherAndAdapters(unittest.TestCase):
         self.assertEqual(out_cx["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
         self.assertIn("spawn_agent(", out_cx["hookSpecificOutput"]["additionalContext"])
 
-        # Antigravity schema
+        # Antigravity schema: UserPromptSubmit returns {} (no injectSteps); PreInvocation emits injectSteps
         ag = AntigravityAdapter()
-        out_ag = ag.handle_payload(
+        out_ag_ups = ag.handle_payload(
             {"hook_event_name": "UserPromptSubmit", "conversationId": "ups-ag", "prompt": prompt},
+            cfg=cfg,
+        )
+        self.assertEqual(out_ag_ups, {})
+
+        out_ag = ag.handle_payload(
+            {"hook_event_name": "PreInvocation", "conversationId": "ups-ag", "lastUserInput": prompt},
             cfg=cfg,
         )
         steps = out_ag["injectSteps"]
         self.assertEqual(len(steps), 1)
         msg = steps[0]["systemMessage"]["systemMessage"]
         self.assertIn('TypeName="', msg)
-        self.assertIn("[jev-routed:", msg)
+        self.assertNotIn("[jev-routed:", msg)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,19 @@
 {
   "thin-orch": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
+        "timeout": 10
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
+        "timeout": 10
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "*",
@@ -24,15 +38,11 @@
         ]
       }
     ],
-    "UserPromptSubmit": [
+    "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
+        "timeout": 10
       }
     ]
   }

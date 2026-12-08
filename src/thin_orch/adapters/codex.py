@@ -49,7 +49,12 @@ class CodexAdapter(BaseAdapter):
         return {"decision": "block", "reason": notice}
 
     def format_post_warn(self, notice: str) -> dict[str, Any]:
-        return {"decision": "block", "reason": notice}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": notice,
+            }
+        }
 
     def format_user_prompt_context(self, context: str) -> dict[str, Any]:
         return {

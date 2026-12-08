@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -25,6 +26,12 @@ from thin_orch.core.config import (
     save_default_config,
     save_tuned_config,
 )
+from thin_orch.core.grill import (
+    check_prompt as grill_check_prompt,
+    get_status as grill_get_status,
+    reset_state as grill_reset_state,
+)
+from thin_orch.core.state import state_dir
 from thin_orch.core.telemetry import telemetry_path
 from thin_orch.installers import get_installers
 
@@ -286,6 +293,59 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_grill_session(session_arg: str | None) -> str:
+    if session_arg and session_arg.strip():
+        return session_arg.strip()
+    for env_key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "THIN_ORCH_SESSION_ID"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    sdir = state_dir()
+    candidates = [p for p in sdir.glob("*.json") if p.is_file() and not p.name.endswith(".tmp")]
+    if candidates:
+        latest = max(candidates, key=lambda p: p.stat().st_mtime)
+        return latest.stem
+    return "default"
+
+
+def _cmd_grill_status(args: argparse.Namespace) -> int:
+    sid = _resolve_grill_session(args.session)
+    st = grill_get_status(sid)
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        roles = ", ".join(st.get("completed_roles") or []) or "none"
+        req = ", ".join(st.get("required_roles") or []) or "none"
+        print(
+            f"grill status (session={sid}): active={st.get('active')} "
+            f"round={st.get('round')} asked_user={st.get('asked_user')} "
+            f"completed=[{roles}] required=[{req}]"
+        )
+        if st.get("topic"):
+            print(f"  topic: {st['topic']}")
+    return 0
+
+
+def _cmd_grill_reset(args: argparse.Namespace) -> int:
+    sid = _resolve_grill_session(args.session)
+    out = grill_reset_state(sid)
+    if getattr(args, "json", False):
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"grill reset: session={sid} active={out.get('active')} round={out.get('round')}")
+    return 0
+
+
+def _cmd_grill_check(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    res = grill_check_prompt(args.prompt, cfg=cfg)
+    if args.json:
+        print(json.dumps(dataclasses.asdict(res), indent=2))
+    else:
+        print(f"is_grill={res.is_grill} tier={res.tier} source={res.source} reason={res.reason}")
+    return 0
+
+
 def _cmd_hook(args: argparse.Namespace) -> int:
     adapter = get_adapter(args.runtime)
     return adapter.run_stdio()
@@ -407,6 +467,24 @@ def build_parser() -> argparse.ArgumentParser:
     fmt_grp.add_argument("--json", action="store_true", help="Emit JSON report.")
     fmt_grp.add_argument("--markdown", action="store_true", help="Emit Markdown report (default).")
     p_aud.set_defaults(func=_cmd_audit)
+
+    p_gr = sub.add_parser("grill", help="Inspect, reset, or test grill-panel protocol state.")
+    gr_sub = p_gr.add_subparsers(dest="grill_command", required=True)
+
+    p_gr_st = gr_sub.add_parser("status", help="Show grill state for a session.")
+    p_gr_st.add_argument("--session", default=None, help="Session ID (defaults to active/latest session).")
+    p_gr_st.add_argument("--json", action="store_true", help="Output JSON.")
+    p_gr_st.set_defaults(func=_cmd_grill_status)
+
+    p_gr_rs = gr_sub.add_parser("reset", help="Reset grill state for a session.")
+    p_gr_rs.add_argument("--session", default=None, help="Session ID (defaults to active/latest session).")
+    p_gr_rs.add_argument("--json", action="store_true", help="Output JSON.")
+    p_gr_rs.set_defaults(func=_cmd_grill_reset)
+
+    p_gr_ck = gr_sub.add_parser("check", help="Check whether a prompt triggers grill mode.")
+    p_gr_ck.add_argument("prompt", help="Prompt text to classify.")
+    p_gr_ck.add_argument("--json", action="store_true", help="Output JSON.")
+    p_gr_ck.set_defaults(func=_cmd_grill_check)
 
     p_hk = sub.add_parser("hook", help="Execute stdin/stdout runtime hook handler (fail-open).")
     p_hk.add_argument(

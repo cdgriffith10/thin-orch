@@ -18,7 +18,7 @@ def parse_codex_file(path: Path) -> SessionTrace | None:
         return None
 
     session_id = path.stem
-    model = "gpt-5.6-terra"
+    model = "gpt-5.4"
     runs: list[InlineRun] = []
     subagents = 0
 

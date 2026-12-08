@@ -3,15 +3,24 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from thin_orch.core.config import ThinOrchConfig, load_config
+from thin_orch.core.daily_log import maybe_spawn_daily_log_worker
 from thin_orch.core.dispatcher import dispatch_prompt
 from thin_orch.core.estimator import estimate_tokens
+from thin_orch.core.grill import (
+    handle_post_tool_use as grill_post_tool_use,
+    handle_pre_tool_use as grill_pre_tool_use,
+    handle_stop as grill_stop,
+    handle_user_prompt as grill_user_prompt,
+)
 from thin_orch.core.policy import (
     SUBAGENT_DISPATCH_TOOLS,
     check_web_isolation,
-    evaluate_inline_gate,
+    evaluate_and_reserve_inline_gate,
+    evaluate_read_preflight,
     evaluate_subagent_routing,
     is_control_plane_exempt,
 )
@@ -46,26 +55,40 @@ class BaseAdapter:
         return self.extract_session_id(payload)
 
     def extract_tool_name(self, payload: dict[str, Any]) -> str:
+        tc = payload.get("toolCall")
+        if isinstance(tc, dict) and tc.get("name"):
+            return str(tc.get("name") or "").strip()
         return str(payload.get("tool_name") or payload.get("toolName") or "").strip()
 
     def extract_tool_input(self, payload: dict[str, Any]) -> Any:
+        tc = payload.get("toolCall")
+        if isinstance(tc, dict) and "args" in tc and tc["args"] is not None:
+            return tc["args"]
         for key in ("tool_input", "toolInput", "input", "arguments"):
             if key in payload and payload[key] is not None:
                 return payload[key]
         return {}
 
     def extract_tool_output(self, payload: dict[str, Any]) -> Any:
-        for key in ("tool_response", "toolOutput", "tool_output", "output", "result"):
+        for key in ("toolResult", "tool_response", "toolOutput", "tool_output", "output", "result"):
             if key in payload and payload[key] is not None:
                 return payload[key]
         return ""
 
     def extract_user_prompt(self, payload: dict[str, Any]) -> str:
-        for key in ("prompt", "user_prompt", "last_user_input", "content"):
+        for key in ("lastUserInput", "prompt", "user_prompt", "last_user_input", "content"):
             v = payload.get(key)
             if isinstance(v, str) and v.strip():
                 return v
         return ""
+
+    def extract_control_dirs(self, payload: dict[str, Any]) -> list[str]:
+        dirs: list[str] = []
+        art = str(payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or "").strip()
+        if art:
+            dirs.append(art)
+            dirs.append(str(Path(art) / "scratch"))
+        return dirs
 
     def detect_subagent(self, payload: dict[str, Any], st: dict[str, Any]) -> tuple[bool, str]:
         if payload.get("is_subagent") or payload.get("isSidechain"):
@@ -129,6 +152,9 @@ class BaseAdapter:
     def format_user_prompt_context(self, context: str) -> dict[str, Any]:
         return {}
 
+    def format_stop_block(self, reason: str) -> dict[str, Any]:
+        return {"decision": "block", "reason": reason}
+
     # --- Event handlers ---
     def handle_user_prompt_submit(
         self, payload: dict[str, Any], cfg: ThinOrchConfig
@@ -137,52 +163,77 @@ class BaseAdapter:
         prompt = self.extract_user_prompt(payload)
         st_before = read_state(skey)
         is_sub, _ = self.detect_subagent(payload, st_before)
-        if not is_sub:
-            prev_calls = int(st_before.get("inline_calls") or 0)
-            prev_tokens = int(st_before.get("inline_tokens") or 0)
+        if is_sub:
+            return {}
 
-            def _mut(st: dict[str, Any]) -> None:
-                reset_inline_counters(st)
-                if prompt:
-                    st["last_user_prompt"] = prompt[:4000]
+        prev_calls = int(st_before.get("inline_calls") or 0)
+        prev_tokens = int(st_before.get("inline_tokens") or 0)
 
-            update_state(skey, _mut)
+        def _mut(st: dict[str, Any]) -> None:
+            reset_inline_counters(st)
+            if prompt:
+                st["last_user_prompt"] = prompt[:4000]
+
+        update_state(skey, _mut)
+        emit_event(
+            "user_prompt_submit",
+            runtime=self.runtime,
+            session_id=skey,
+            data={"reset_calls": prev_calls, "reset_tokens": prev_tokens},
+            cfg=cfg,
+        )
+
+        try:
+            plan = dispatch_prompt(
+                prompt,
+                runtime=self.runtime,
+                cfg=cfg,
+                is_subagent=is_sub,
+                last_dispatched_prompt_hash=str(st_before.get("last_dispatched_prompt_hash") or ""),
+            )
+        except Exception:
+            plan = None
+
+        grill_res = grill_user_prompt(
+            skey,
+            prompt,
+            is_subagent=is_sub,
+            cfg=cfg,
+            jev_intent=(plan.jev_grill_choice if plan is not None else None),
+            runtime=self.runtime,
+        )
+
+        parts: list[str] = []
+        if plan is not None and plan.directive:
+            update_state(skey, lambda s: s.__setitem__("last_dispatched_prompt_hash", plan.prompt_hash))
             emit_event(
-                "user_prompt_submit",
+                "auto_dispatch",
                 runtime=self.runtime,
                 session_id=skey,
-                data={"reset_calls": prev_calls, "reset_tokens": prev_tokens},
+                data={
+                    "delegation_level": cfg.delegation_level,
+                    "source": plan.source,
+                    "latency_ms": plan.latency_ms,
+                    "task_count": len(plan.tasks),
+                    "roles": [t.role for t in plan.tasks],
+                    "grill_intent": plan.grill_intent,
+                },
                 cfg=cfg,
             )
+            parts.append(plan.directive)
+            if grill_res.active and grill_res.directive and not plan.grill_intent:
+                parts.append(grill_res.directive)
+        elif grill_res.active and grill_res.directive:
+            parts.append(grill_res.directive)
 
-            try:
-                plan = dispatch_prompt(
-                    prompt,
-                    runtime=self.runtime,
-                    cfg=cfg,
-                    is_subagent=is_sub,
-                    last_dispatched_prompt_hash=str(st_before.get("last_dispatched_prompt_hash") or ""),
-                )
-            except Exception:
-                plan = None
-
-            if plan is not None and plan.directive:
-                update_state(skey, lambda s: s.__setitem__("last_dispatched_prompt_hash", plan.prompt_hash))
-                emit_event(
-                    "auto_dispatch",
-                    runtime=self.runtime,
-                    session_id=skey,
-                    data={
-                        "delegation_level": cfg.delegation_level,
-                        "source": plan.source,
-                        "latency_ms": plan.latency_ms,
-                        "task_count": len(plan.tasks),
-                        "roles": [t.role for t in plan.tasks],
-                    },
-                    cfg=cfg,
-                )
-                return self.format_user_prompt_context(plan.directive)
+        if parts:
+            return self.format_user_prompt_context("\n\n".join(parts))
         return {}
+
+    def handle_pre_invocation(
+        self, payload: dict[str, Any], cfg: ThinOrchConfig
+    ) -> dict[str, Any]:
+        return self.handle_user_prompt_submit(payload, cfg)
 
     def handle_pre_tool_use(
         self, payload: dict[str, Any], cfg: ThinOrchConfig
@@ -190,6 +241,7 @@ class BaseAdapter:
         skey = self.state_key(payload)
         tool_name = self.extract_tool_name(payload)
         tool_input = self.extract_tool_input(payload)
+        control_dirs = self.extract_control_dirs(payload)
         st = read_state(skey)
         is_sub, agent_role = self.detect_subagent(payload, st)
 
@@ -224,7 +276,7 @@ class BaseAdapter:
                 return self.format_pre_warn(web_dec.reason)
             return self.format_pre_allow()
 
-        # P4: Subagent dispatch routing & Main inline reset
+        # P4: Subagent dispatch routing, grill seat recording & Main inline reset
         if tool_name.strip().lower() in SUBAGENT_DISPATCH_TOOLS:
             role_or_type, prompt, req_model = self.extract_subagent_fields(payload, tool_input)
             dec, deny_hash = evaluate_subagent_routing(
@@ -240,6 +292,16 @@ class BaseAdapter:
             )
             if deny_hash:
                 update_state(skey, lambda s: record_denied_hash(s, deny_hash))
+
+            grill_pre_tool_use(
+                skey,
+                tool_name,
+                tool_input,
+                is_subagent=is_sub,
+                routing_allowed=(dec.action != "deny"),
+                cfg=cfg,
+                runtime=self.runtime,
+            )
 
             emit_event(
                 "subagent_dispatch",
@@ -269,24 +331,80 @@ class BaseAdapter:
                 return self.format_pre_warn(dec.reason)
             return self.format_pre_allow()
 
-        # Runtime-specific pre-flight guards (e.g. Claude Code Read file-size check)
+        # Grill PreToolUse gate (user-question tools require completed high-tier grill seat)
+        grill_dec = grill_pre_tool_use(
+            skey,
+            tool_name,
+            tool_input,
+            is_subagent=is_sub,
+            routing_allowed=True,
+            cfg=cfg,
+            runtime=self.runtime,
+        )
+        if grill_dec is not None:
+            emit_event(
+                "pre_tool_use",
+                runtime=self.runtime,
+                session_id=skey,
+                data={
+                    "tool_name": tool_name,
+                    "is_subagent": is_sub,
+                    "decision": grill_dec.action,
+                    "reason_code": grill_dec.reason_code,
+                },
+                cfg=cfg,
+            )
+            if grill_dec.action == "deny":
+                return self.format_pre_deny(grill_dec.reason)
+            if grill_dec.action == "warn":
+                return self.format_pre_warn(grill_dec.reason)
+
+        # Runtime-specific pre-flight guards
         extra = self.pre_tool_extra(payload, skey, is_sub, tool_name, tool_input, st, cfg)
         if extra is not None:
             return extra
 
-        # P1: Bounded Inline Gate (k <= 2 AND S <= 2,000 tok)
-        dec, deny_hash = evaluate_inline_gate(
+        # Shared cross-runtime Read preflight guard (text files + oversized vision images)
+        pf_dec, pf_hash, pf_tokens = evaluate_read_preflight(
             tool_name=tool_name,
             tool_input=tool_input,
-            inline_calls=int(st.get("inline_calls") or 0),
-            inline_tokens=int(st.get("inline_tokens") or 0),
+            is_subagent=is_sub,
             denied_hashes=list(st.get("denied_hashes") or []),
+            runtime=self.runtime,
+            cfg=cfg,
+            control_dirs=control_dirs,
+        )
+        if pf_dec is not None:
+            if pf_hash:
+                update_state(skey, lambda s: record_denied_hash(s, pf_hash))
+            emit_event(
+                "pre_tool_use",
+                runtime=self.runtime,
+                session_id=skey,
+                data={
+                    "tool_name": tool_name,
+                    "is_subagent": is_sub,
+                    "decision": pf_dec.action,
+                    "reason_code": pf_dec.reason_code,
+                    "est_tokens": pf_tokens,
+                },
+                cfg=cfg,
+            )
+            if pf_dec.action == "deny":
+                return self.format_pre_deny(pf_dec.reason)
+            if pf_dec.action == "warn":
+                return self.format_pre_warn(pf_dec.reason)
+
+        # P1: Atomic Bounded Inline Gate (reserves inline_calls in PreToolUse under lock)
+        dec, cur_calls, cur_tokens = evaluate_and_reserve_inline_gate(
+            session_id=skey,
+            tool_name=tool_name,
+            tool_input=tool_input,
             is_subagent=is_sub,
             runtime=self.runtime,
             cfg=cfg,
+            control_dirs=control_dirs,
         )
-        if deny_hash:
-            update_state(skey, lambda s: record_denied_hash(s, deny_hash))
 
         emit_event(
             "pre_tool_use",
@@ -297,8 +415,8 @@ class BaseAdapter:
                 "is_subagent": is_sub,
                 "decision": dec.action,
                 "reason_code": dec.reason_code,
-                "inline_calls": int(st.get("inline_calls") or 0),
-                "inline_tokens": int(st.get("inline_tokens") or 0),
+                "inline_calls": cur_calls,
+                "inline_tokens": cur_tokens,
             },
             cfg=cfg,
         )
@@ -315,9 +433,18 @@ class BaseAdapter:
         tool_name = self.extract_tool_name(payload)
         tool_input = self.extract_tool_input(payload)
         tool_output = self.extract_tool_output(payload)
+        control_dirs = self.extract_control_dirs(payload)
 
         st_before = read_state(skey)
         is_sub, _ = self.detect_subagent(payload, st_before)
+
+        grill_post_tool_use(
+            skey,
+            tool_name,
+            tool_input,
+            is_subagent=is_sub,
+            cfg=cfg,
+        )
 
         # Subagent dispatch resets Main counters on completion too.
         if tool_name.strip().lower() in SUBAGENT_DISPATCH_TOOLS:
@@ -328,7 +455,7 @@ class BaseAdapter:
         if is_sub and cfg.subagent_bypass:
             return {}
 
-        if is_control_plane_exempt(tool_name, tool_input, cfg):
+        if is_control_plane_exempt(tool_name, tool_input, cfg, control_dirs=control_dirs):
             return {}
 
         est = estimate_tokens(
@@ -337,11 +464,10 @@ class BaseAdapter:
             image_flat_tokens=cfg.image_flat_tokens,
         )
 
-        # Update cumulative inline counters.
+        # Accumulate inline_tokens only (inline_calls already atomically reserved in PreToolUse).
         def _update(st: dict[str, Any]) -> tuple[int, int]:
-            calls = int(st.get("inline_calls") or 0) + 1
+            calls = int(st.get("inline_calls") or 0)
             tokens = int(st.get("inline_tokens") or 0) + est.tokens
-            st["inline_calls"] = calls
             st["inline_tokens"] = tokens
             return calls, tokens
 
@@ -418,6 +544,31 @@ class BaseAdapter:
                 data={"reset_calls": prev_calls, "reset_tokens": prev_tokens},
                 cfg=cfg,
             )
+            stop_dec = grill_stop(
+                skey,
+                payload,
+                is_subagent=is_sub,
+                cfg=cfg,
+                runtime=self.runtime,
+            )
+            if stop_dec.block:
+                emit_event(
+                    "stop_blocked",
+                    runtime=self.runtime,
+                    session_id=skey,
+                    data={"reason": stop_dec.reason},
+                    cfg=cfg,
+                )
+                return self.format_stop_block(stop_dec.reason)
+            tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+            maybe_spawn_daily_log_worker(
+                skey,
+                tp,
+                is_subagent=is_sub,
+                runtime=self.runtime,
+                cfg=cfg,
+                payload=payload,
+            )
         return {}
 
     def handle_payload(
@@ -428,6 +579,8 @@ class BaseAdapter:
             return {}
         config = cfg if cfg is not None else load_config()
         event = self.extract_event_name(payload)
+        if event == "PreInvocation":
+            return self.handle_pre_invocation(payload, config)
         if event == "UserPromptSubmit":
             return self.handle_user_prompt_submit(payload, config)
         if event == "PreToolUse":

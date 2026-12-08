@@ -57,6 +57,11 @@ class CodexInstaller:
                     "hooks": [{"type": "command", "command": hook_cmd}],
                 }
             ],
+            "Stop": [
+                {
+                    "hooks": [{"type": "command", "command": hook_cmd}],
+                }
+            ],
         }
 
     def install(self, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
@@ -163,7 +168,7 @@ class CodexInstaller:
         cdir = self.codex_dir()
         hooks_path = cdir / "hooks.json"
         config_toml = cdir / "config.toml"
-        required_events = ("PreToolUse", "PostToolUse", "UserPromptSubmit")
+        required_events = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop")
         registered_events: list[str] = []
         hooks_ok = False
         if hooks_path.is_file():

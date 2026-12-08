@@ -8,10 +8,12 @@ import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
+from urllib.parse import urlparse
 
-from thin_orch.core.config import ThinOrchConfig
+from thin_orch.core.config import ThinOrchConfig, config_path, data_dir
 from thin_orch.core.models import TIER_RANK, infer_model_tier
+from thin_orch.core.state import record_denied_hash, reserve_inline_call, update_state
 
 # Control-plane orchestration & UI tools never count toward bounded inline limits.
 EXEMPT_ORCHESTRATION_TOOLS: frozenset[str] = frozenset(
@@ -68,6 +70,11 @@ FILE_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+READ_TOOLS: frozenset[str] = frozenset({"read", "read_file", "view_file"})
+IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".tiff", ".tif"}
+)
+
 FAST_ROLES: frozenset[str] = frozenset(
     {"recon", "scout", "librarian", "explore", "lookup", "search", "grep", "sweep"}
 )
@@ -81,15 +88,30 @@ HIGH_ROLES: frozenset[str] = frozenset(
 GRILL_TAG_RX = re.compile(r"\[grill-(?:questioner|blind):[^\]]*\]", re.IGNORECASE)
 USER_MODEL_REQ_RX = re.compile(
     r"(?:\b(?:use|with|on|via|run(?:\s+on)?|model\s*[:=])\s+"
-    r"(opus(?:-5\.5)?|sonnet(?:-5\.5)?|haiku(?:-5[-.]5)?|fable(?:-5\.2)?|"
-    r"flash_lite|flash-lite|flash|inherit|gpt-5\.4-mini|gpt-5\.6-sol|gpt-5\.6-terra)\b)",
+    r"(opus(?:-[0-9.]+)?|sonnet(?:-[0-9.]+)?|haiku(?:-[0-9.-]+)?|"
+    r"claude-(?:opus|sonnet|haiku)-[0-9.-]+|"
+    r"fable(?:-5\.2)?|flash_lite|flash-lite|flash|inherit|"
+    r"gemini-2\.5-(?:pro|flash-lite|flash)|"
+    r"gpt-5(?:\.4-mini|\.3-codex|\.4|-mini)?|gpt-4\.1(?:-mini|-nano)?|gpt-4o(?:-mini)?|"
+    r"o3|o4-mini|gpt-5\.6-(?:sol|terra))\b)",
     re.IGNORECASE,
 )
 
 # Localhost targets allowed for curl/wget without finder isolation.
-LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
-URL_RX = re.compile(r"https?://(\[::1\]|[^\s/:\"'`]+)", re.IGNORECASE)
-CURL_WGET_RX = re.compile(r"(?:^|[;&|\s(])(?:curl|wget)\b", re.IGNORECASE)
+LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+URL_ANY_RX = re.compile(r"https?://[^\s\"'`;|&()<>]+", re.IGNORECASE)
+CURL_WGET_RX = re.compile(r"(?:^|[;&|\s(\"'`])(?:curl|wget)\b", re.IGNORECASE)
+INTERPRETER_NET_RX = re.compile(
+    r"\b(?:python3?|node|deno|bun|ruby|perl|php|bash|sh|zsh|dash)\b"
+    r"[\s\S]*?"
+    r"(?:\b(?:urllib(?:\.request)?|requests|httpx|aiohttp|http\.client|urlopen|fetch|axios|undici|"
+    r"http\.get|https\.get|net::http|lwp|curl|wget)\b)",
+    re.IGNORECASE,
+)
+HEADER_FLAG_RX = re.compile(
+    r"(?:\s|^)(?:-H|--header)(?:\s+|\s*=\s*)(?:\"[^\"]*\"|'[^']*'|\S+)",
+    re.IGNORECASE,
+)
 
 
 def canonical_args_hash(tool_name: str, tool_input: Any) -> str:
@@ -158,10 +180,6 @@ def is_exempt_shell_command(cmd: str) -> bool:
     exe = os.path.basename(tokens[0]).lower()
     if exe == "thin-orch":
         return True
-    if exe == "jev-route":
-        return True
-    if exe == "lab" and len(tokens) >= 2 and tokens[1].lower() in {"next", "spec", "card", "plan", "how"}:
-        return True
     if exe == "git":
         # Handle `git status ...` or `git -C <dir> status ...`
         idx = 1
@@ -177,10 +195,35 @@ def is_exempt_shell_command(cmd: str) -> bool:
     return False
 
 
+def _resolve_control_dirs(extra_dirs: Iterable[str | Path] | None = None) -> list[Path]:
+    dirs: list[Path] = [
+        data_dir().resolve(strict=False),
+        config_path().parent.resolve(strict=False),
+    ]
+    env_scratch = os.environ.get("THIN_ORCH_SCRATCH_DIR", "").strip()
+    if env_scratch:
+        dirs.append(Path(env_scratch).expanduser().resolve(strict=False))
+    if extra_dirs:
+        for d in extra_dirs:
+            if d:
+                dirs.append(Path(os.path.expanduser(str(d))).resolve(strict=False))
+    return dirs
+
+
+def _is_within_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
 def is_control_plane_exempt(
     tool_name: str,
     tool_input: Any,
     cfg: ThinOrchConfig,
+    *,
+    control_dirs: Iterable[str | Path] | None = None,
 ) -> bool:
     """Return True if the tool invocation belongs to the control plane (exempt from P1 gate)."""
     norm = tool_name.strip().lower()
@@ -190,9 +233,63 @@ def is_control_plane_exempt(
         return is_exempt_shell_command(_extract_command(tool_input))
     if norm in FILE_TOOLS:
         paths = _extract_file_paths(tool_input)
-        if paths and all(Path(p).name in cfg.exempt_files for p in paths):
-            return True
+        if not paths:
+            return False
+        allowed_dirs = _resolve_control_dirs(control_dirs)
+        exempt_names = set(cfg.exempt_files)
+        for p in paths:
+            resolved = Path(os.path.expanduser(p)).resolve(strict=False)
+            if resolved.name not in exempt_names:
+                return False
+            if not any(_is_within_dir(resolved, d) for d in allowed_dirs):
+                return False
+        return True
     return False
+
+
+def _is_external_network_command(cmd: str) -> bool:
+    """Detect external network access in shell commands, including spoofed Host/userinfo and wrappers."""
+    if not cmd:
+        return False
+    has_curl_wget = bool(CURL_WGET_RX.search(cmd))
+    has_interp_net = bool(INTERPRETER_NET_RX.search(cmd))
+    if not (has_curl_wget or has_interp_net):
+        return False
+
+    urls = URL_ANY_RX.findall(cmd)
+    if urls:
+        for raw_url in urls:
+            cleaned_url = raw_url.rstrip("),.;'\"")
+            try:
+                parsed = urlparse(cleaned_url)
+            except ValueError:
+                return True
+            host = (parsed.hostname or "").lower()
+            if host not in LOCALHOST_HOSTS:
+                return True
+        return False
+
+    # Strip `-H "Host: localhost"` style headers before checking bare-host targets.
+    stripped_headers = HEADER_FLAG_RX.sub(" ", cmd)
+    if has_interp_net:
+        return not bool(
+            re.search(
+                r"(?:^|[\s'\"(=])(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/\s'\")]|$)",
+                stripped_headers,
+                re.IGNORECASE,
+            )
+        )
+    try:
+        tokens = shlex.split(stripped_headers)
+    except ValueError:
+        tokens = stripped_headers.split()
+    for tok in tokens:
+        low_tok = tok.lower()
+        if "@" in low_tok:
+            return True
+        if re.match(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/.*)?$", low_tok):
+            return False
+    return True
 
 
 def check_web_isolation(
@@ -204,7 +301,7 @@ def check_web_isolation(
     runtime: str,
     cfg: ThinOrchConfig,
 ) -> PolicyDecision | None:
-    """P5: Block Main and non-finder subagents from web tools and non-localhost curl/wget."""
+    """P5: Block Main and non-finder subagents from web tools and non-localhost network commands."""
     if not cfg.web_isolation:
         return None
     if is_subagent and agent_role.strip().lower() == "finder":
@@ -212,21 +309,13 @@ def check_web_isolation(
 
     norm = tool_name.strip().lower()
     is_web_tool = norm in WEB_TOOLS
-    is_external_curl = False
+    is_external_cmd = (
+        _is_external_network_command(_extract_command(tool_input))
+        if norm in SHELL_TOOLS
+        else False
+    )
 
-    if norm in SHELL_TOOLS:
-        cmd = _extract_command(tool_input)
-        if CURL_WGET_RX.search(cmd):
-            hosts = [m.group(1).lower() for m in URL_RX.finditer(cmd)]
-            if hosts:
-                is_external_curl = any(h not in LOCALHOST_HOSTS for h in hosts)
-            else:
-                # curl/wget with bare hostname (e.g., `curl example.com`) without localhost
-                lowered = cmd.lower()
-                if not any(lh in lowered for lh in LOCALHOST_HOSTS):
-                    is_external_curl = True
-
-    if not (is_web_tool or is_external_curl):
+    if not (is_web_tool or is_external_cmd):
         return None
 
     finder_model = cfg.model_for_tier(runtime, "mid")
@@ -264,13 +353,23 @@ def required_tier_for_subagent(role_or_type: str, prompt: str) -> tuple[str | No
     if GRILL_TAG_RX.search(prompt or "") or GRILL_TAG_RX.search(role_or_type or ""):
         return "high", True
     role_norm = (role_or_type or "").strip().lower()
-    for token in re.split(r"[^a-z0-9]+", role_norm):
+    # Hyphenated subroles like `builder-verify` inherit their top-level role (`builder` -> mid).
+    if "-" in role_norm and " " not in role_norm:
+        prefix = role_norm.split("-", 1)[0]
+        if prefix in MID_ROLES:
+            return "mid", False
+        if prefix in FAST_ROLES:
+            return "fast", False
+        if prefix in HIGH_ROLES:
+            return "high", False
+    tokens = [t for t in re.split(r"[^a-z0-9]+", role_norm) if t]
+    for token in tokens:
         if token in HIGH_ROLES:
             return "high", False
-    for token in re.split(r"[^a-z0-9]+", role_norm):
+    for token in tokens:
         if token in MID_ROLES:
             return "mid", False
-    for token in re.split(r"[^a-z0-9]+", role_norm):
+    for token in tokens:
         if token in FAST_ROLES:
             return "fast", False
     return None, False
@@ -403,12 +502,13 @@ def evaluate_inline_gate(
     is_subagent: bool,
     runtime: str,
     cfg: ThinOrchConfig,
+    control_dirs: Iterable[str | Path] | None = None,
 ) -> tuple[PolicyDecision, str | None]:
     """P1: Enforce bounded inline gate (k <= 2 AND S <= 2,000 tok) with deny-once circuit breaker."""
     if is_subagent and cfg.subagent_bypass:
         return PolicyDecision(action="allow", reason_code="subagent_bypass"), None
 
-    if is_control_plane_exempt(tool_name, tool_input, cfg):
+    if is_control_plane_exempt(tool_name, tool_input, cfg, control_dirs=control_dirs):
         return PolicyDecision(action="allow", reason_code="control_plane_exempt"), None
 
     over_calls = inline_calls >= cfg.max_inline_calls
@@ -425,7 +525,7 @@ def evaluate_inline_gate(
     reason = (
         f"[thin-orch/bounded-inline] Main inline budget exceeded "
         f"(calls={inline_calls}/{cfg.max_inline_calls}, tokens={inline_tokens}/{cfg.max_inline_tokens}). "
-        f"Delegate multi-step lookups to `{fast_model}` (recon/scout) or edits/builds to `{mid_model}` (builder), "
+        f"Delegate multi-step lookups to `{fast_model}` (recon) or edits/builds to `{mid_model}` (builder), "
         f"or retry the exact same call if intentionally required."
     )
     if cfg.mode == "enforce":
@@ -441,4 +541,210 @@ def evaluate_inline_gate(
     return (
         PolicyDecision(action="audit", reason_code="bounded_inline_exceeded", reason=reason),
         None,
+    )
+
+
+def evaluate_and_reserve_inline_gate(
+    *,
+    session_id: str,
+    tool_name: str,
+    tool_input: Any,
+    is_subagent: bool,
+    runtime: str,
+    cfg: ThinOrchConfig,
+    control_dirs: Iterable[str | Path] | None = None,
+) -> tuple[PolicyDecision, int, int]:
+    """Atomically evaluate P1 gate and reserve inline_calls in PreToolUse under lock.
+
+    Exempt tools, subagent-bypassed calls, and denied calls never increment inline_calls.
+    Returns (decision, inline_calls_after, inline_tokens_current).
+    """
+    if is_subagent and cfg.subagent_bypass:
+        return PolicyDecision(action="allow", reason_code="subagent_bypass"), 0, 0
+
+    if is_control_plane_exempt(tool_name, tool_input, cfg, control_dirs=control_dirs):
+        return PolicyDecision(action="allow", reason_code="control_plane_exempt"), 0, 0
+
+    def _mutate(st: dict[str, Any]) -> tuple[PolicyDecision, int, int]:
+        cur_calls = int(st.get("inline_calls") or 0)
+        cur_tokens = int(st.get("inline_tokens") or 0)
+        dec, deny_hash = evaluate_inline_gate(
+            tool_name=tool_name,
+            tool_input=tool_input,
+            inline_calls=cur_calls,
+            inline_tokens=cur_tokens,
+            denied_hashes=list(st.get("denied_hashes") or []),
+            is_subagent=is_subagent,
+            runtime=runtime,
+            cfg=cfg,
+            control_dirs=control_dirs,
+        )
+        if dec.action == "deny":
+            if deny_hash:
+                record_denied_hash(st, deny_hash)
+            return dec, cur_calls, cur_tokens
+        new_calls = reserve_inline_call(st)
+        return dec, new_calls, cur_tokens
+
+    return update_state(session_id, _mutate)
+
+
+def evaluate_read_preflight(
+    *,
+    tool_name: str,
+    tool_input: Any,
+    is_subagent: bool,
+    denied_hashes: list[str],
+    runtime: str,
+    cfg: ThinOrchConfig,
+    control_dirs: Iterable[str | Path] | None = None,
+) -> tuple[PolicyDecision | None, str | None, int]:
+    """Pre-flight file/image size guard across all runtimes before reading large files inline.
+
+    Returns (PolicyDecision | None, arg_hash_if_deny, est_tokens).
+    """
+    if is_subagent and cfg.subagent_bypass:
+        return None, None, 0
+    if tool_name.strip().lower() not in READ_TOOLS or not isinstance(tool_input, dict):
+        return None, None, 0
+    if is_control_plane_exempt(tool_name, tool_input, cfg, control_dirs=control_dirs):
+        return None, None, 0
+
+    paths = _extract_file_paths(tool_input)
+    if not paths:
+        return None, None, 0
+    path = Path(os.path.expanduser(paths[0]))
+    if not path.is_file():
+        return None, None, 0
+
+    arg_hash = canonical_args_hash(tool_name, tool_input)
+    fast_model = cfg.model_for_tier(runtime, "fast")
+
+    # Image check (e.g. PNG ~1,590 flat vision tokens)
+    if path.suffix.lower() in IMAGE_EXTENSIONS:
+        est_tokens = int(cfg.image_flat_tokens)
+        if est_tokens <= cfg.read_preflight_max_tokens:
+            return None, None, est_tokens
+        if arg_hash in denied_hashes:
+            return None, None, est_tokens
+        reason = (
+            f"[thin-orch/read-preflight] Image `{path.name}` adds ~{est_tokens:,} vision tokens "
+            f"(> {cfg.read_preflight_max_tokens:,} tok inline budget). "
+            f"Delegate inspecting it to a subagent or retry the exact read to override."
+        )
+        if cfg.mode == "enforce":
+            return (
+                PolicyDecision(
+                    action="deny",
+                    reason_code="read_preflight_oversized_image",
+                    reason=reason,
+                ),
+                arg_hash,
+                est_tokens,
+            )
+        if cfg.mode == "warn":
+            return (
+                PolicyDecision(
+                    action="warn",
+                    reason_code="read_preflight_oversized_image",
+                    reason=reason,
+                ),
+                None,
+                est_tokens,
+            )
+        return (
+            PolicyDecision(
+                action="audit",
+                reason_code="read_preflight_oversized_image",
+                reason=reason,
+            ),
+            None,
+            est_tokens,
+        )
+
+    # Bounded slice check: Claude/Codex `limit`/`offset` or Antigravity `StartLine`/`EndLine`
+    limit = tool_input.get("limit")
+    offset = tool_input.get("offset")
+    start_line = tool_input.get("StartLine")
+    end_line = tool_input.get("EndLine")
+    lim_int = 0
+    off_int = 1
+    if limit is not None:
+        try:
+            lim_int = int(limit)
+            off_int = max(1, int(offset or 1))
+        except (TypeError, ValueError):
+            lim_int = 0
+    elif start_line is not None and end_line is not None:
+        try:
+            s_l = max(1, int(start_line))
+            e_l = int(end_line)
+            if e_l >= s_l:
+                lim_int = e_l - s_l + 1
+                off_int = s_l
+        except (TypeError, ValueError):
+            lim_int = 0
+
+    if 0 < lim_int <= cfg.read_preflight_small_limit:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                start_idx = max(0, off_int - 1)
+                slice_chars = 0
+                for idx, line in enumerate(fh):
+                    if idx < start_idx:
+                        continue
+                    if idx >= start_idx + lim_int:
+                        break
+                    slice_chars += len(line)
+            slice_toks = round(slice_chars / cfg.chars_per_token)
+            if slice_toks <= cfg.read_preflight_max_tokens:
+                return None, None, slice_toks
+        except Exception:
+            return None, None, 0
+
+    try:
+        size_bytes = path.stat().st_size
+    except OSError:
+        return None, None, 0
+    est_tokens = round(size_bytes / cfg.chars_per_token)
+    if est_tokens <= cfg.read_preflight_max_tokens:
+        return None, None, est_tokens
+
+    if arg_hash in denied_hashes:
+        return None, None, est_tokens
+
+    reason = (
+        f"[thin-orch/read-preflight] `{path.name}` is ~{est_tokens:,} tokens "
+        f"({size_bytes:,} bytes > {cfg.read_preflight_max_tokens:,} tok inline budget). "
+        f"Delegate reading it to `{fast_model}` (`recon`) or pass a small `limit` "
+        f"(<= {cfg.read_preflight_small_limit} lines), or retry the exact Read to override."
+    )
+    if cfg.mode == "enforce":
+        return (
+            PolicyDecision(
+                action="deny",
+                reason_code="read_preflight_oversized",
+                reason=reason,
+            ),
+            arg_hash,
+            est_tokens,
+        )
+    if cfg.mode == "warn":
+        return (
+            PolicyDecision(
+                action="warn",
+                reason_code="read_preflight_oversized",
+                reason=reason,
+            ),
+            None,
+            est_tokens,
+        )
+    return (
+        PolicyDecision(
+            action="audit",
+            reason_code="read_preflight_oversized",
+            reason=reason,
+        ),
+        None,
+        est_tokens,
     )

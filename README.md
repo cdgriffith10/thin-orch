@@ -37,10 +37,10 @@ Keeping tiny checks (`k <= 2` calls **AND** `S <= 2,000` tokens) inline captures
 - **P1 — Bounded Inline Gate:** Allow `k <= 2` AND `S <= 2,000` tokens (`~4,780–5,000` chars). `PreToolUse` denies once when `inline_calls >= 2` OR `inline_tokens > 2000`, with an exact-repeat `(tool, args)` hash circuit breaker so intentional retries never deadlock. Resets on `UserPromptSubmit` and subagent dispatch.
 - **P2 — Calibrated Estimator + PNG Normalization:** Uses `2.39 chars/token` (OLS `R^2 = 0.828` on code/JSON/shell, not `4 chars/tok`) and flat `1,590` tokens per image (`data:image/...;base64,...`, Anthropic `image`, OpenAI `image_url`/`input_image`).
 - **P3 — PostToolUse Output Spill:** Oversized outputs (`> 2,000` tok) are archived to `<state_dir>/spill/<session_id>/<ts>-<tool>.txt` and replaced with a `1,200`-char preview + spill path. Never mutates historical transcript turns.
-- **P4 — 3-Tier Subagent Routing:**
+- **P4 — 3-Tier Subagent Routing (Public-Model Defaults):**
   - **Fast (`haiku` / `flash_lite` / `gpt-5.4-mini`):** `recon`, `scout`, `librarian`
-  - **Mid (`sonnet` / `flash` / `gpt-5.6-sol`):** `builder`, `finder`, `scribe` (blocks downgrading to fast)
-  - **High (`opus` / `inherit` / `gpt-5.6-terra`):** `verify`, `reviewer`, `analyst`, `experimenter`, plus `[grill-questioner:]` & `[grill-blind:]` tags (never downgraded)
+  - **Mid (`sonnet` / `flash` / `gpt-5.3-codex`):** `builder`, `finder`, `scribe` (blocks downgrading to fast)
+  - **High (`opus` / `inherit` / `gpt-5.4`):** `verify`, `reviewer`, `analyst`, `experimenter`, plus `[grill-questioner:]` & `[grill-blind:]` tags (never downgraded)
 - **P5 — Mandatory Web Isolation:** Blocks `search_web`, `read_url_content`, `WebSearch`, `WebFetch`, and non-localhost `curl`/`wget` outside `finder` (`localhost`/`127.0.0.1`/`::1` allowed).
 - **P6 — Unified Telemetry & Offline Replay:** Secret-scrubbed JSONL telemetry + `thin-orch audit` across `thin-orch`, Claude Code, Antigravity, and Codex logs.
 
@@ -91,12 +91,37 @@ python3 install.py                  # installs Antigravity, Claude Code, and Cod
 
 ---
 
-## Fast Turn-Entry Auto-Dispatcher (`UserPromptSubmit`)
+## Fast Turn-Entry Auto-Dispatcher (`UserPromptSubmit` / `PreInvocation`)
 
-On every main-session prompt, `UserPromptSubmit` runs a fail-open 2-stage router before emitting a compact `<= 800`-char dispatch directive:
+On every main-session prompt (`PreInvocation` on Antigravity; `UserPromptSubmit` on Claude Code and Codex), `thin-orch` runs a fail-open 2-stage router before emitting a compact `<= 800`-char dispatch directive across the 4 portable roles (`recon`, `builder`, `finder`, `verify`):
 
-1. **Stage 0 (Deterministic `<1ms`):** Skips subagents, `delegation_level <= 0.0`, slash commands, short acknowledgments, and duplicate prompt hashes; splits multi-task prompts (`<= 5` tasks) while protecting fenced/inline code; prepends a `scout` triage task for unstructured prompts `> 1,500` chars; fast-routes web signals (`finder`) and pure lookups (`recon`).
-2. **Stage 1 (Parallel Jev + Heuristic Fallback):** Qualified tasks (`score >= auto_dispatch_threshold`) route in parallel through Jev when `jev_mode` is `auto`/`on` and `TYPESAFE_API_KEY` is present (and no secret pattern is detected), falling back cleanly on timeout/error to the `<1ms` deterministic heuristic classifier.
+1. **Stage 0 (Deterministic `<1ms`):** Skips subagents, `delegation_level <= 0.0`, slash commands (except grill commands), short acknowledgments, and duplicate prompt hashes; splits multi-task prompts (`<= 5` tasks) while protecting fenced/inline code; prepends a `recon` triage task for unstructured prompts `> 1,500` chars; fast-routes web signals (`finder`) and pure lookups (`recon`).
+2. **Stage 1 (Parallel Jev + Heuristic Fallback):** Qualified tasks (`score >= auto_dispatch_threshold`) route in parallel through Jev when `jev_mode` is `auto`/`on` and `JEV_API_KEY`/`TYPESAFE_API_KEY` is present (and no secret pattern is detected), falling back cleanly on timeout/error to the `<1ms` deterministic heuristic classifier.
+
+---
+
+## Portable Grill-Panel Protocol (`thin-orch grill`)
+
+Built-in adversarial scoping across **Antigravity**, **Claude Code**, and **OpenAI Codex** (main sessions only — subagents are excluded):
+
+- **Turn-1 Detection (Jev + Offline Tier 0–3 Fallback):** Activates on explicit commands (`/grill-me`, `/interview`) and natural requests (`"interview me"`, `"ask me clarifying questions before coding"`, `"poke holes in this spec"`, `"stress-test my plan"`, `"play devil's advocate"`), or when Jev classifies `grill_intent=grill`. Strips noise (compaction summaries, `<task-notification>`, `SUB-GOAL`, code blocks, URLs) and blocks false positives on meta discussions (`"fix the grill hook"`) and negations (`"don't ask clarifying questions, just build"`).
+- **Multi-Round Seat Enforcement:** Every round requires dispatching a high-tier `[grill-questioner: round=N role=verify]` subagent before calling `AskUserQuestion` / `ask_question` / `request_user_input`. After the user answers, the next turn auto-advances to Round `N + 1` and re-arms the gate.
+- **`Stop` Plain-Text Bypass Guard:** Blocks unpaneled plain-text grilling questions on `Stop` (`decision="continue"` on Antigravity, `decision="block"` on Claude Code & Codex) with a 1-retry safety valve so sessions never deadlock.
+- **CLI Inspection & Reset:**
+  ```bash
+  ./bin/thin-orch grill status [--session <id>] [--json]
+  ./bin/thin-orch grill reset  [--session <id>] [--json]
+  ./bin/thin-orch grill check  "poke holes in this spec" [--json]
+  ```
+
+---
+
+## Optional Detached Haiku Daily Log (`Stop` Hook)
+
+Opt-in (`daily_log_enabled: false` by default) background transcript-to-Daily-Log summarization triggered on `Stop` for **main sessions only** (strictly skipped when `is_subagent=True` or when the runtime is not listed in `daily_log_enabled_runtimes`):
+
+- Spawns a detached `python3 -m thin_orch.core.daily_log` worker (`start_new_session=True`) so `Stop` never adds latency.
+- Reads only newly appended JSONL transcript lines from `daily_log_offset` (Codex, Claude Code, and Antigravity formats), scrubs secrets, summarizes via `claude-haiku-5-5` (falling back to deterministic extraction if no `ANTHROPIC_API_KEY`), invokes `daily_log_append_command`, and advances `daily_log_offset`.
 
 ---
 
@@ -139,6 +164,12 @@ Config lives at `~/.config/thin-orch/config.json` (or `$THIN_ORCH_HOME/config.js
 | `model_routing` | `true` | Enforce 3-tier subagent routing and downgrade guards |
 | `model_routing_disabled_runtimes` | `[]` | List of runtimes where `model_routing` is disabled (e.g. `["claude_code"]`) |
 | `subagent_bypass` | `true` | Exempt subagents from Main's `k <= 2, S <= 2000` gate |
+| `grill_enabled` | `true` | Enable portable grill-panel Turn-1 detection, per-round seat gate, and `Stop` guard |
+| `daily_log_enabled` | `false` | Opt-in detached Haiku transcript-to-Daily-Log `Stop` worker (main sessions only) |
+| `daily_log_model` | `"claude-haiku-5-5"` | Anthropic model used by the detached daily-log summarizer |
+| `daily_log_append_command` | `""` | Command invoked by the daily-log worker (e.g. `"daily-log-append"`) |
+| `daily_log_vault_name` | `""` | Optional `--vault` argument passed to `daily_log_append_command` |
+| `daily_log_enabled_runtimes` | `[]` | Restrict daily-log worker to specific runtimes (e.g. `["codex"]`) |
 
 Environment overrides:
 - `THIN_ORCH_HOME`: custom state/telemetry/config directory (defaults to `~/.local/share/thin-orch`)

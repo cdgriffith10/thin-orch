@@ -1,6 +1,6 @@
 name = "finder"
 description = "Mid-tier web research specialist for web_search and external documentation lookup."
-model = "gpt-5.6-sol"
+model = "gpt-5.3-codex"
 sandbox_mode = "read-only"
 instructions = """
 Search public web sources for the requested question and return concise findings with URLs.

@@ -108,14 +108,30 @@ class TestPolicyEngine(unittest.TestCase):
             self.assertIsNone(h)
 
     def test_control_plane_exemptions(self) -> None:
-        self.assertTrue(is_control_plane_exempt("read_file", {"path": "/tmp/scratch/GOAL.md"}, self.cfg))
-        self.assertTrue(is_control_plane_exempt("Edit", {"file_path": "/x/CASE.md"}, self.cfg))
+        self.assertTrue(
+            is_control_plane_exempt(
+                "read_file",
+                {"path": "/tmp/scratch/GOAL.md"},
+                self.cfg,
+                control_dirs=["/tmp/scratch"],
+            )
+        )
+        self.assertFalse(is_control_plane_exempt("read_file", {"path": "/tmp/scratch/GOAL.md"}, self.cfg))
+        self.assertFalse(is_control_plane_exempt("Edit", {"file_path": "/x/CASE.md"}, self.cfg))
+        self.assertTrue(
+            is_control_plane_exempt(
+                "Edit",
+                {"file_path": "/x/CASE.md"},
+                self.cfg,
+                control_dirs=["/x"],
+            )
+        )
         self.assertTrue(is_control_plane_exempt("ask_question", {}, self.cfg))
         self.assertTrue(is_control_plane_exempt("Bash", {"command": "git status -sb"}, self.cfg))
-        self.assertTrue(is_control_plane_exempt("run_command", {"CommandLine": "jev-route fix bug"}, self.cfg))
-        self.assertTrue(is_control_plane_exempt("Bash", {"command": "lab next my-study --json"}, self.cfg))
         self.assertTrue(is_control_plane_exempt("Bash", {"command": "thin-orch status"}, self.cfg))
-        # Chained shell commands are NOT exempt
+        # Non-portable or chained shell commands are NOT exempt
+        self.assertFalse(is_control_plane_exempt("run_command", {"CommandLine": "jev-route fix bug"}, self.cfg))
+        self.assertFalse(is_control_plane_exempt("Bash", {"command": "lab next my-study --json"}, self.cfg))
         self.assertFalse(is_control_plane_exempt("Bash", {"command": "git status && cat big.log"}, self.cfg))
         self.assertFalse(is_control_plane_exempt("Read", {"file_path": "src/app.py"}, self.cfg))
 

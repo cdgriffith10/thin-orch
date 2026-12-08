@@ -1,6 +1,6 @@
 name = "verify"
 description = "High-tier independent verification and review agent."
-model = "gpt-5.6-terra"
+model = "gpt-5.4"
 sandbox_mode = "read-only"
 instructions = """
 Independently verify claims, code changes, and test outputs without editing repository files.

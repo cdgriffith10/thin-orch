@@ -1,7 +1,6 @@
 """Atomic per-session state persistence and PostToolUse output spilling."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -9,6 +8,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypeVar
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 from thin_orch.core.config import data_dir
 
@@ -61,14 +70,40 @@ def read_state(session_id: str) -> dict[str, Any]:
     return st
 
 
+def _lock_file(fh: Any) -> None:
+    """Acquire an exclusive advisory lock cross-platform (POSIX flock, Windows msvcrt, or no-op)."""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError:
+            pass
+
+
+def _unlock_file(fh: Any) -> None:
+    """Release an exclusive advisory lock cross-platform."""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
 def update_state(session_id: str, fn: Callable[[dict[str, Any]], T]) -> T:
-    """Atomically read-modify-write per-session state under an advisory flock."""
+    """Atomically read-modify-write per-session state under a cross-platform advisory lock."""
     root = state_dir()
     key = safe_id(session_id)
     st_path = root / f"{key}.json"
     lock_path = root / f"{key}.lock"
     with open(lock_path, "a+", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        _lock_file(lf)
         try:
             st = _default_state()
             if st_path.is_file():
@@ -84,7 +119,7 @@ def update_state(session_id: str, fn: Callable[[dict[str, Any]], T]) -> T:
             os.replace(tmp, st_path)
             return result
         finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            _unlock_file(lf)
 
 
 def reset_inline_counters(st: dict[str, Any]) -> None:
@@ -93,6 +128,21 @@ def reset_inline_counters(st: dict[str, Any]) -> None:
     st["inline_tokens"] = 0
     st["denied_hashes"] = []
     st["last_reset_at"] = round(time.time(), 3)
+
+
+def reserve_inline_call(st: dict[str, Any]) -> int:
+    """Atomically reserve one inline call slot in PreToolUse and return the new count."""
+    calls = int(st.get("inline_calls") or 0) + 1
+    st["inline_calls"] = calls
+    return calls
+
+
+def accumulate_inline_tokens(st: dict[str, Any], est_tokens: int) -> tuple[int, int]:
+    """Accumulate PostToolUse token footprint without double-counting inline_calls."""
+    calls = int(st.get("inline_calls") or 0)
+    tokens = int(st.get("inline_tokens") or 0) + max(0, int(est_tokens))
+    st["inline_tokens"] = tokens
+    return calls, tokens
 
 
 def record_denied_hash(st: dict[str, Any], arg_hash: str) -> None:
