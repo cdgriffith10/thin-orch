@@ -34,7 +34,7 @@ Across 40,053 inline calls, Main sits at a median context size of **65,998 token
 Each extra turn Main stays inline forces it to re-read ~66,000 cached tokens ($0.0132/turn at $0.20/M) and emit ~659 median output tokens ($0.0132/turn on Opus, $0.0264/turn on Fable). Before counting a single byte of new tool output, each extra inline turn adds **~$0.026 on Opus** and **~$0.040 on Fable**.
 
 **3. Future reads plus the 60-minute cache cliff.**
-Once a token enters Main, it hangs around for a median of 14 remaining turns (mean **16.7 reads**) before compaction clears it, adding $3.33/M in cache reads. Step away for over 60 minutes between turns (which happens on 1.34% of turn gaps) and the 1-hour cache expires with a **98.0% full miss rate**. That produces **0.264 expected rewrites** per call ($2.11/M on Opus, $4.22/M on Fable).
+Once a token enters Main, it hangs around for a median of 14 remaining turns (mean **16.66 reads**) before compaction clears it, adding $3.33/M in cache reads. Step away for over 60 minutes between turns (which happens on 1.34% of turn gaps) and the 1-hour cache expires with a **98.0% full miss rate**. That produces **0.264 expected rewrites** per call ($2.11/M on Opus, $4.22/M on Fable).
 
 ### The PNG Base64 Trap That Almost Fooled the Math
 
