@@ -1,0 +1,430 @@
+"""Shared fail-open hook processing pipeline across all runtimes."""
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any
+
+from thin_orch.core.config import ThinOrchConfig, load_config
+from thin_orch.core.estimator import estimate_tokens
+from thin_orch.core.policy import (
+    SUBAGENT_DISPATCH_TOOLS,
+    check_web_isolation,
+    evaluate_inline_gate,
+    evaluate_subagent_routing,
+    is_control_plane_exempt,
+)
+from thin_orch.core.state import (
+    read_state,
+    record_denied_hash,
+    reset_inline_counters,
+    spill_tool_output,
+    update_state,
+)
+from thin_orch.core.telemetry import emit_event
+
+
+class BaseAdapter:
+    """Base fail-open hook adapter implementing P1-P6 across runtimes."""
+
+    runtime: str = "base"
+
+    def extract_event_name(self, payload: dict[str, Any]) -> str:
+        raw = str(payload.get("hook_event_name") or payload.get("hookEventName") or "").strip()
+        return raw
+
+    def extract_session_id(self, payload: dict[str, Any]) -> str:
+        for key in ("session_id", "conversationId", "conversation_id", "thread_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return "unknown"
+
+    def state_key(self, payload: dict[str, Any]) -> str:
+        """Session state key (subclasses may isolate by agent_id)."""
+        return self.extract_session_id(payload)
+
+    def extract_tool_name(self, payload: dict[str, Any]) -> str:
+        return str(payload.get("tool_name") or payload.get("toolName") or "").strip()
+
+    def extract_tool_input(self, payload: dict[str, Any]) -> Any:
+        for key in ("tool_input", "toolInput", "input", "arguments"):
+            if key in payload and payload[key] is not None:
+                return payload[key]
+        return {}
+
+    def extract_tool_output(self, payload: dict[str, Any]) -> Any:
+        for key in ("tool_response", "toolOutput", "tool_output", "output", "result"):
+            if key in payload and payload[key] is not None:
+                return payload[key]
+        return ""
+
+    def extract_user_prompt(self, payload: dict[str, Any]) -> str:
+        for key in ("prompt", "user_prompt", "last_user_input", "content"):
+            v = payload.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+        return ""
+
+    def detect_subagent(self, payload: dict[str, Any], st: dict[str, Any]) -> tuple[bool, str]:
+        if payload.get("is_subagent") or payload.get("isSidechain"):
+            role = str(payload.get("agent_type") or payload.get("role") or st.get("agent_role") or "")
+            return True, role
+        if st.get("is_subagent"):
+            return True, str(st.get("agent_role") or "")
+        return False, ""
+
+    def extract_subagent_fields(
+        self, payload: dict[str, Any], tool_input: Any
+    ) -> tuple[str, str, str]:
+        """Return (role_or_type, prompt, requested_model) from a subagent dispatch tool call."""
+        if not isinstance(tool_input, dict):
+            return "", "", ""
+        role = str(
+            tool_input.get("subagent_type")
+            or tool_input.get("TypeName")
+            or tool_input.get("agent_type")
+            or tool_input.get("Role")
+            or tool_input.get("role")
+            or ""
+        )
+        prompt = str(tool_input.get("prompt") or tool_input.get("Prompt") or "")
+        model = str(tool_input.get("model") or tool_input.get("Model") or "")
+        return role, prompt, model
+
+    def pre_tool_extra(
+        self,
+        payload: dict[str, Any],
+        session_key: str,
+        is_subagent: bool,
+        tool_name: str,
+        tool_input: Any,
+        st: dict[str, Any],
+        cfg: ThinOrchConfig,
+    ) -> dict[str, Any] | None:
+        return None
+
+    # --- Runtime output formatting ---
+    def format_pre_allow(self) -> dict[str, Any]:
+        return {}
+
+    def format_pre_deny(self, reason: str) -> dict[str, Any]:
+        return {"decision": "deny", "reason": reason}
+
+    def format_pre_warn(self, reason: str) -> dict[str, Any]:
+        return {}
+
+    def format_pre_rewrite(
+        self, tool_input: dict[str, Any], recommended_model: str, reason: str
+    ) -> dict[str, Any]:
+        return self.format_pre_allow()
+
+    def format_post_spill(self, tool_name: str, notice: str) -> dict[str, Any]:
+        return {}
+
+    def format_post_warn(self, notice: str) -> dict[str, Any]:
+        return {}
+
+    # --- Event handlers ---
+    def handle_user_prompt_submit(
+        self, payload: dict[str, Any], cfg: ThinOrchConfig
+    ) -> dict[str, Any]:
+        skey = self.state_key(payload)
+        prompt = self.extract_user_prompt(payload)
+        st_before = read_state(skey)
+        is_sub, _ = self.detect_subagent(payload, st_before)
+        if not is_sub:
+            prev_calls = int(st_before.get("inline_calls") or 0)
+            prev_tokens = int(st_before.get("inline_tokens") or 0)
+
+            def _mut(st: dict[str, Any]) -> None:
+                reset_inline_counters(st)
+                if prompt:
+                    st["last_user_prompt"] = prompt[:4000]
+
+            update_state(skey, _mut)
+            emit_event(
+                "user_prompt_submit",
+                runtime=self.runtime,
+                session_id=skey,
+                data={"reset_calls": prev_calls, "reset_tokens": prev_tokens},
+                cfg=cfg,
+            )
+        return {}
+
+    def handle_pre_tool_use(
+        self, payload: dict[str, Any], cfg: ThinOrchConfig
+    ) -> dict[str, Any]:
+        skey = self.state_key(payload)
+        tool_name = self.extract_tool_name(payload)
+        tool_input = self.extract_tool_input(payload)
+        st = read_state(skey)
+        is_sub, agent_role = self.detect_subagent(payload, st)
+
+        # P5: Mandatory Web Isolation (Main AND non-finder subagents)
+        web_dec = check_web_isolation(
+            tool_name,
+            tool_input,
+            is_subagent=is_sub,
+            agent_role=agent_role,
+            runtime=self.runtime,
+            cfg=cfg,
+        )
+        if web_dec is not None:
+            emit_event(
+                "pre_tool_use",
+                runtime=self.runtime,
+                session_id=skey,
+                data={
+                    "tool_name": tool_name,
+                    "is_subagent": is_sub,
+                    "agent_role": agent_role,
+                    "decision": web_dec.action,
+                    "reason_code": web_dec.reason_code,
+                    "inline_calls": int(st.get("inline_calls") or 0),
+                    "inline_tokens": int(st.get("inline_tokens") or 0),
+                },
+                cfg=cfg,
+            )
+            if web_dec.action == "deny":
+                return self.format_pre_deny(web_dec.reason)
+            if web_dec.action == "warn":
+                return self.format_pre_warn(web_dec.reason)
+            return self.format_pre_allow()
+
+        # P4: Subagent dispatch routing & Main inline reset
+        if tool_name.strip().lower() in SUBAGENT_DISPATCH_TOOLS:
+            role_or_type, prompt, req_model = self.extract_subagent_fields(payload, tool_input)
+            dec, deny_hash = evaluate_subagent_routing(
+                role_or_type=role_or_type,
+                prompt=prompt,
+                requested_model=req_model,
+                last_user_prompt=str(st.get("last_user_prompt") or ""),
+                runtime=self.runtime,
+                cfg=cfg,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                denied_hashes=list(st.get("denied_hashes") or []),
+            )
+            if deny_hash:
+                update_state(skey, lambda s: record_denied_hash(s, deny_hash))
+
+            emit_event(
+                "subagent_dispatch",
+                runtime=self.runtime,
+                session_id=skey,
+                data={
+                    "role": role_or_type,
+                    "requested_model": req_model,
+                    "routed_model": dec.recommended_model or req_model,
+                    "tier": dec.target_tier,
+                    "decision": dec.action,
+                    "reason_code": dec.reason_code,
+                },
+                cfg=cfg,
+            )
+
+            if dec.action == "deny":
+                return self.format_pre_deny(dec.reason)
+
+            # Allowed subagent dispatch resets Main's bounded inline counters immediately.
+            if not is_sub:
+                update_state(skey, reset_inline_counters)
+
+            if dec.action == "rewrite_model" and isinstance(tool_input, dict):
+                return self.format_pre_rewrite(tool_input, dec.recommended_model, dec.reason)
+            if dec.action == "warn":
+                return self.format_pre_warn(dec.reason)
+            return self.format_pre_allow()
+
+        # Runtime-specific pre-flight guards (e.g. Claude Code Read file-size check)
+        extra = self.pre_tool_extra(payload, skey, is_sub, tool_name, tool_input, st, cfg)
+        if extra is not None:
+            return extra
+
+        # P1: Bounded Inline Gate (k <= 2 AND S <= 2,000 tok)
+        dec, deny_hash = evaluate_inline_gate(
+            tool_name=tool_name,
+            tool_input=tool_input,
+            inline_calls=int(st.get("inline_calls") or 0),
+            inline_tokens=int(st.get("inline_tokens") or 0),
+            denied_hashes=list(st.get("denied_hashes") or []),
+            is_subagent=is_sub,
+            runtime=self.runtime,
+            cfg=cfg,
+        )
+        if deny_hash:
+            update_state(skey, lambda s: record_denied_hash(s, deny_hash))
+
+        emit_event(
+            "pre_tool_use",
+            runtime=self.runtime,
+            session_id=skey,
+            data={
+                "tool_name": tool_name,
+                "is_subagent": is_sub,
+                "decision": dec.action,
+                "reason_code": dec.reason_code,
+                "inline_calls": int(st.get("inline_calls") or 0),
+                "inline_tokens": int(st.get("inline_tokens") or 0),
+            },
+            cfg=cfg,
+        )
+        if dec.action == "deny":
+            return self.format_pre_deny(dec.reason)
+        if dec.action == "warn":
+            return self.format_pre_warn(dec.reason)
+        return self.format_pre_allow()
+
+    def handle_post_tool_use(
+        self, payload: dict[str, Any], cfg: ThinOrchConfig
+    ) -> dict[str, Any]:
+        skey = self.state_key(payload)
+        tool_name = self.extract_tool_name(payload)
+        tool_input = self.extract_tool_input(payload)
+        tool_output = self.extract_tool_output(payload)
+
+        st_before = read_state(skey)
+        is_sub, _ = self.detect_subagent(payload, st_before)
+
+        # Subagent dispatch resets Main counters on completion too.
+        if tool_name.strip().lower() in SUBAGENT_DISPATCH_TOOLS:
+            if not is_sub:
+                update_state(skey, reset_inline_counters)
+            return {}
+
+        if is_sub and cfg.subagent_bypass:
+            return {}
+
+        if is_control_plane_exempt(tool_name, tool_input, cfg):
+            return {}
+
+        est = estimate_tokens(
+            tool_output,
+            chars_per_token=cfg.chars_per_token,
+            image_flat_tokens=cfg.image_flat_tokens,
+        )
+
+        # Update cumulative inline counters.
+        def _update(st: dict[str, Any]) -> tuple[int, int]:
+            calls = int(st.get("inline_calls") or 0) + 1
+            tokens = int(st.get("inline_tokens") or 0) + est.tokens
+            st["inline_calls"] = calls
+            st["inline_tokens"] = tokens
+            return calls, tokens
+
+        new_calls, new_tokens = update_state(skey, _update)
+
+        spilled_path = ""
+        response: dict[str, Any] = {}
+
+        # P3: PostToolUse output spill when single output exceeds max_inline_tokens
+        if est.tokens > cfg.max_inline_tokens and cfg.mode in ("enforce", "warn"):
+            out_text = (
+                tool_output
+                if isinstance(tool_output, str)
+                else json.dumps(tool_output, ensure_ascii=False, default=str)
+            )
+            spill = spill_tool_output(
+                skey,
+                tool_name,
+                out_text,
+                est_tokens=est.tokens,
+                preview_chars=cfg.spill_preview_chars,
+                recommended_model=cfg.model_for_tier(self.runtime, "fast"),
+            )
+            spilled_path = str(spill.spill_path)
+            update_state(
+                skey,
+                lambda s: s.__setitem__("total_spills", int(s.get("total_spills") or 0) + 1),
+            )
+            if cfg.mode == "enforce":
+                response = self.format_post_spill(tool_name, spill.notice)
+            else:
+                response = self.format_post_warn(spill.notice)
+        elif cfg.mode == "warn" and (new_calls >= cfg.max_inline_calls or new_tokens > cfg.max_inline_tokens):
+            nudge = (
+                f"[thin-orch warn] Inline budget reached (calls={new_calls}/{cfg.max_inline_calls}, "
+                f"tokens={new_tokens}/{cfg.max_inline_tokens}). Delegate next step to a subagent."
+            )
+            response = self.format_post_warn(nudge)
+
+        emit_event(
+            "post_tool_use",
+            runtime=self.runtime,
+            session_id=skey,
+            data={
+                "tool_name": tool_name,
+                "is_subagent": is_sub,
+                "raw_chars": est.raw_chars,
+                "text_chars": est.text_chars,
+                "est_tokens": est.tokens,
+                "image_count": est.image_count,
+                "spilled": bool(spilled_path),
+                "spill_path": spilled_path,
+                "inline_calls": new_calls,
+                "inline_tokens": new_tokens,
+            },
+            cfg=cfg,
+        )
+        return response
+
+    def handle_stop(
+        self, payload: dict[str, Any], cfg: ThinOrchConfig
+    ) -> dict[str, Any]:
+        skey = self.state_key(payload)
+        st_before = read_state(skey)
+        is_sub, _ = self.detect_subagent(payload, st_before)
+        if not is_sub:
+            prev_calls = int(st_before.get("inline_calls") or 0)
+            prev_tokens = int(st_before.get("inline_tokens") or 0)
+            update_state(skey, reset_inline_counters)
+            emit_event(
+                "stop",
+                runtime=self.runtime,
+                session_id=skey,
+                data={"reset_calls": prev_calls, "reset_tokens": prev_tokens},
+                cfg=cfg,
+            )
+        return {}
+
+    def handle_payload(
+        self, payload: dict[str, Any], *, cfg: ThinOrchConfig | None = None
+    ) -> dict[str, Any]:
+        """Dispatch a single hook payload cleanly; fail-open on any unexpected state."""
+        if not isinstance(payload, dict):
+            return {}
+        config = cfg if cfg is not None else load_config()
+        event = self.extract_event_name(payload)
+        if event == "UserPromptSubmit":
+            return self.handle_user_prompt_submit(payload, config)
+        if event == "PreToolUse":
+            return self.handle_pre_tool_use(payload, config)
+        if event == "PostToolUse":
+            return self.handle_post_tool_use(payload, config)
+        if event == "Stop":
+            return self.handle_stop(payload, config)
+        return {}
+
+    def run_stdio(self) -> int:
+        """Read JSON from stdin, process fail-open, write JSON to stdout, always exit 0."""
+        payload: dict[str, Any] = {}
+        try:
+            raw = sys.stdin.read()
+            if not raw.strip():
+                sys.stdout.write("{}")
+                return 0
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                sys.stdout.write("{}")
+                return 0
+            payload = parsed
+            out = self.handle_payload(payload)
+            sys.stdout.write(json.dumps(out))
+            return 0
+        except Exception:
+            if self.extract_event_name(payload) == "PreToolUse":
+                sys.stdout.write(json.dumps(self.format_pre_allow()))
+            else:
+                sys.stdout.write("{}")
+            return 0

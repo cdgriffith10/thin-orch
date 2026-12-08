@@ -1,0 +1,39 @@
+{
+  "thin-orch": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__THIN_ORCH_CMD__ hook --runtime antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

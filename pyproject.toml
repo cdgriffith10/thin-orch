@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thin-orch"
+version = "0.1.0"
+description = "Bounded inline orchestration, 3-tier subagent routing, output spilling, and 3-engine counterfactual cost auditing for Antigravity, Claude Code, and OpenAI Codex."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["agents", "orchestration", "claude-code", "codex", "antigravity", "telemetry"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.scripts]
+thin-orch = "thin_orch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+thin_orch = [
+    "templates/*.md",
+    "templates/antigravity/*.json",
+    "templates/antigravity/rules/*.md",
+    "templates/claude_code/*.md",
+    "templates/codex/*.toml",
+]

@@ -1,0 +1,6 @@
+{
+  "name": "thin-orch",
+  "displayName": "Thin Orchestrator",
+  "version": "0.1.0",
+  "description": "Bounded inline orchestration (k<=2, S<=2000 tok), 3-tier subagent routing, PostToolUse spill, and web isolation."
+}
