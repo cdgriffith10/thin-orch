@@ -662,6 +662,8 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
         self.assertFalse(res_jev_neg.is_grill)
 
     def test_multi_round_seat_gate_auto_advance_and_stop_valve_across_all_three_runtimes(self) -> None:
+        # Updated from legacy N=1 single-questioner-only gate: active grill rounds now
+        # require >=1 high-tier [grill-questioner:] AND >=2 distinct high-tier [grill-blind:] seats.
         cfg = ThinOrchConfig(mode="enforce", grill_enabled=True, jev_mode="off")
 
         runtime_specs = [
@@ -673,6 +675,7 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 "ask_question",
                 "invoke_subagent",
                 lambda r: {"TypeName": "verify", "Model": "inherit", "Prompt": f"[grill-questioner: round={r} role=verify] probe"},
+                lambda r, role: {"TypeName": role, "Model": "inherit", "Prompt": f"[grill-blind: round={r} role={role}] Analyze tradeoffs independently."},
                 lambda out: out.get("decision") == "deny",
                 lambda out: out.get("decision") == "allow",
                 "continue",
@@ -685,6 +688,7 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 "AskUserQuestion",
                 "Agent",
                 lambda r: {"subagent_type": "verify", "model": "opus", "prompt": f"[grill-questioner: round={r} role=verify] probe"},
+                lambda r, role: {"subagent_type": role, "model": "opus", "prompt": f"[grill-blind: round={r} role={role}] Analyze tradeoffs independently."},
                 lambda out: out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
                 lambda out: out == {},
                 "block",
@@ -697,6 +701,7 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 "request_user_input",
                 "spawn_agent",
                 lambda r: {"agent_type": "verify", "model": "gpt-5.4", "prompt": f"[grill-questioner: round={r} role=verify] probe"},
+                lambda r, role: {"agent_type": role, "model": "gpt-5.4", "prompt": f"[grill-blind: round={r} role={role}] Analyze tradeoffs independently."},
                 lambda out: out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
                 lambda out: out == {},
                 "block",
@@ -711,6 +716,7 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
             q_tool,
             sub_tool,
             make_sub_input,
+            make_blind_input,
             is_denied,
             is_allowed,
             stop_decision,
@@ -729,7 +735,7 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
             self.assertTrue(t1, f"{adapter.runtime} should emit grill directive")
             self.assertEqual(grill_mod.get_status(sid)["round"], 1)
 
-            # Calling user-question tool BEFORE [grill-questioner: round=1 role=verify] -> DENIED
+            # Calling user-question tool BEFORE seats -> DENIED
             pre_q1_blocked = adapter.handle_payload(
                 {
                     "hook_event_name": "PreToolUse",
@@ -739,7 +745,7 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 },
                 cfg=cfg,
             )
-            self.assertTrue(is_denied(pre_q1_blocked), f"{adapter.runtime} must block {q_tool} before seat")
+            self.assertTrue(is_denied(pre_q1_blocked), f"{adapter.runtime} must block {q_tool} before seats")
 
             # Stop with plain-text questions -> BLOCKED once, then 2nd Stop hits 1-retry safety valve
             stop1 = adapter.handle_payload(
@@ -761,13 +767,55 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
             )
             self.assertEqual(stop2, {})
 
-            # Dispatch [grill-questioner: round=1 role=verify] -> unlocks Round 1 user-question tool
+            # Dispatch ONLY [grill-questioner: round=1 role=verify] -> still DENIED (needs >=2 blind seats)
             adapter.handle_payload(
                 {
                     "hook_event_name": "PreToolUse",
                     id_key: sid,
                     "tool_name": sub_tool,
                     "tool_input": make_sub_input(1),
+                },
+                cfg=cfg,
+            )
+            pre_q1_only_q = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {"questions": []},
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(pre_q1_only_q), f"{adapter.runtime} must require >=2 blind seats")
+
+            # Dispatch 1st blind seat -> still DENIED (1/2)
+            adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": sub_tool,
+                    "tool_input": make_blind_input(1, "analyst"),
+                },
+                cfg=cfg,
+            )
+            pre_q1_one_blind = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {"questions": []},
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(pre_q1_one_blind), f"{adapter.runtime} must require 2nd distinct blind seat")
+
+            # Dispatch 2nd distinct blind seat -> unlocks Round 1 user-question tool
+            adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": sub_tool,
+                    "tool_input": make_blind_input(1, "reviewer"),
                 },
                 cfg=cfg,
             )
@@ -780,10 +828,10 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 },
                 cfg=cfg,
             )
-            self.assertTrue(is_allowed(pre_q1_ok), f"{adapter.runtime} should allow {q_tool} after seat")
+            self.assertTrue(is_allowed(pre_q1_ok), f"{adapter.runtime} should allow {q_tool} after questioner + 2 blind seats")
 
-            # PostToolUse marks asked_user=True
-            adapter.handle_payload(
+            # PostToolUse marks asked_user=True and emits side-by-side reveal reminder
+            post_q1 = adapter.handle_payload(
                 {
                     "hook_event_name": "PostToolUse",
                     id_key: sid,
@@ -794,8 +842,9 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 cfg=cfg,
             )
             self.assertTrue(grill_mod.get_status(sid)["asked_user"])
+            self.assertTrue(post_q1, f"{adapter.runtime} PostToolUse should emit blind reveal reminder")
 
-            # Turn 2: user replies -> auto-advances to Round 2 and resets completed_roles
+            # Turn 2: user replies -> auto-advances to Round 2 and resets completed_roles & completed_blind_seats
             adapter.handle_payload(
                 {
                     "hook_event_name": prompt_event,
@@ -808,8 +857,9 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
             self.assertEqual(st_r2["round"], 2)
             self.assertFalse(st_r2["asked_user"])
             self.assertEqual(st_r2["completed_roles"], [])
+            self.assertEqual(st_r2["completed_blind_seats"], [])
 
-            # Round 2 question tool is blocked again until round=2 seat runs
+            # Round 2 question tool is blocked again until round=2 seats run
             pre_q2_blocked = adapter.handle_payload(
                 {
                     "hook_event_name": "PreToolUse",
@@ -831,15 +881,43 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
                 },
                 cfg=cfg,
             )
+            adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": sub_tool,
+                    "tool_input": make_blind_input(1, "analyst"),
+                },
+                cfg=cfg,
+            )
             self.assertEqual(grill_mod.get_status(sid)["completed_roles"], [])
+            self.assertEqual(grill_mod.get_status(sid)["completed_blind_seats"], [])
 
-            # Correct round=2 seat unlocks Round 2
+            # Correct round=2 questioner + 2 distinct blind seats unlock Round 2
             adapter.handle_payload(
                 {
                     "hook_event_name": "PreToolUse",
                     id_key: sid,
                     "tool_name": sub_tool,
                     "tool_input": make_sub_input(2),
+                },
+                cfg=cfg,
+            )
+            adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": sub_tool,
+                    "tool_input": make_blind_input(2, "engineer"),
+                },
+                cfg=cfg,
+            )
+            adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": sub_tool,
+                    "tool_input": make_blind_input(2, "architect"),
                 },
                 cfg=cfg,
             )
@@ -923,6 +1001,636 @@ class TestPortableGrillPanel(unittest.TestCase, _IsolatedEnvMixin):
         rs_data = json.loads(out_rs.getvalue())
         self.assertFalse(rs_data["active"])
         self.assertEqual(rs_data["round"], 0)
+
+    def test_blind_sanitizer_and_leak_detection(self) -> None:
+        dirty = (
+            "Should we migrate auth to OAuth2 or keep session cookies?\n"
+            "Options:\n"
+            "- Option A: OAuth2 (Recommended) ➡️\n"
+            "- Choice 1: Session cookies\n"
+            "Alternatives:\n"
+            "- Magic links\n"
+            "Recommendation: I recommend OAuth2 for multi-tenant SSO.\n"
+            "Main-agent pick: OAuth2\n"
+            "User answered: We support enterprise SSO.\n"
+            "User chose OAuth2."
+        )
+        cleaned = grill_mod.sanitize_question_blind(dirty)
+        self.assertIn("Should we migrate auth to OAuth2 or keep session cookies?", cleaned)
+        for leaked_frag in (
+            "(Recommended)",
+            "➡️",
+            "Options:",
+            "Option A",
+            "Choice 1",
+            "Alternatives:",
+            "Recommendation:",
+            "Main-agent pick:",
+            "I recommend",
+            "User answered:",
+            "User chose",
+        ):
+            self.assertNotIn(leaked_frag, cleaned)
+        self.assertEqual(grill_mod.detect_blind_leak(cleaned), [])
+
+        # detect_blind_leak catches all leak classes individually
+        self.assertTrue(grill_mod.detect_blind_leak("Pick (Recommended) path"))
+        self.assertTrue(grill_mod.detect_blind_leak("Go ➡️ this way"))
+        self.assertTrue(grill_mod.detect_blind_leak("Choices:\n- A\n- B"))
+        self.assertTrue(grill_mod.detect_blind_leak("Option A: Foo"))
+        self.assertTrue(grill_mod.detect_blind_leak("My recommendation is Postgres."))
+        self.assertTrue(grill_mod.detect_blind_leak("The user answered: low latency."))
+
+        # detect_panel_leak_to_user catches all roles + generic panel/seat attributions
+        leaks = [
+            "Experimenter recommends running an A/B test first.",
+            "Analyst: use Postgres.",
+            "Per the reviewer, avoid global state.",
+            "Verify's position is to keep the monolith.",
+            "Verifier favored Redis.",
+            "Engineer seat says microservices add latency.",
+            "ML: use a linear baseline.",
+            "Architect's pick is event sourcing.",
+            "The blind panel split 2-1 on this.",
+            "Blind seat 1 chose SQLite.",
+            "Panelist 2 flagged migration risk.",
+        ]
+        for sample in leaks:
+            self.assertTrue(
+                grill_mod.detect_panel_leak_to_user(sample),
+                f"Expected panel leak detection for {sample!r}",
+            )
+
+        # Normal technical questions do NOT false-trigger panel leak detection
+        clean_qs = [
+            "Should we verify the TLS certificate chain in CI?",
+            "Which ML framework does your team maintain?",
+            "Are you targeting an engineer or end-user workflow?",
+        ]
+        for q in clean_qs:
+            self.assertEqual(
+                grill_mod.detect_panel_leak_to_user(q),
+                [],
+                f"Unexpected panel leak for {q!r}",
+            )
+
+    def test_grill_blind_leak_tier_and_panel_leak_guards(self) -> None:
+        cfg = ThinOrchConfig(mode="enforce", grill_enabled=True, jev_mode="off")
+        cc = ClaudeCodeAdapter()
+        sid = "grill-guard-1"
+        cc.handle_payload(
+            {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "/grill-me on auth"},
+            cfg=cfg,
+        )
+
+        # Leaked [grill-blind:] dispatch -> DENIED and NOT recorded
+        leaked_sub = cc.handle_payload(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "tool_name": "Agent",
+                "tool_input": {
+                    "subagent_type": "analyst",
+                    "model": "opus",
+                    "prompt": "[grill-blind: round=1 role=analyst] Options:\n- OAuth2 (Recommended)\n- Cookies",
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(leaked_sub["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(grill_mod.get_status(sid)["completed_blind_seats"], [])
+
+        # Downgraded [grill-blind:] dispatch -> DENIED and NOT recorded
+        for bad_model in ("flash", "sonnet", "flash_lite", "haiku"):
+            bad_sub = cc.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sid,
+                    "tool_name": "Agent",
+                    "tool_input": {
+                        "subagent_type": "analyst",
+                        "model": bad_model,
+                        "prompt": "[grill-blind: round=1 role=analyst] Analyze auth independently.",
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertEqual(bad_sub["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(grill_mod.get_status(sid)["completed_blind_seats"], [])
+
+        # Dispatch valid questioner + 2 clean flexible high-tier blind seats (ml + experimenter)
+        for sub_in in (
+            {"subagent_type": "analyst", "model": "opus", "prompt": "[grill-questioner: round=1 role=analyst] Ask hard questions."},
+            {"subagent_type": "ml", "model": "opus", "prompt": "[grill-blind: round=1 role=ml] Assess fraud signals."},
+            {"subagent_type": "experimenter", "model": "opus", "prompt": "[grill-blind: round=1 role=experimenter] Assess rollout risk."},
+        ):
+            out = cc.handle_payload(
+                {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Agent", "tool_input": sub_in},
+                cfg=cfg,
+            )
+            self.assertEqual(out, {})
+
+        # Panel leak in AskUserQuestion -> DENIED even when seats are complete
+        leaked_ask = cc.handle_payload(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "tool_name": "AskUserQuestion",
+                "tool_input": {
+                    "questions": [{"question": "ML says use neural nets; what do you prefer?"}]
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(leaked_ask["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Clean AskUserQuestion -> ALLOWED
+        clean_ask = cc.handle_payload(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "tool_name": "AskUserQuestion",
+                "tool_input": {
+                    "questions": [{"question": "What latency SLA does login require?"}]
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(clean_ask, {})
+
+    def test_non_grill_decision_gate_across_runtimes(self) -> None:
+        cfg = ThinOrchConfig(mode="enforce", grill_enabled=True, jev_mode="off")
+        runtimes = [
+            (
+                AntigravityAdapter(),
+                "conversationId",
+                "ask_question",
+                "invoke_subagent",
+                lambda role, model, prompt: {"TypeName": role, "Model": model, "Prompt": prompt},
+                lambda out: out.get("decision") == "deny",
+                lambda out: out.get("decision") == "allow",
+                lambda post: bool(post.get("systemMessage")),
+            ),
+            (
+                ClaudeCodeAdapter(),
+                "session_id",
+                "AskUserQuestion",
+                "Agent",
+                lambda role, model, prompt: {"subagent_type": role, "model": model, "prompt": prompt},
+                lambda out: out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
+                lambda out: out == {},
+                lambda post: bool(post.get("hookSpecificOutput", {}).get("additionalContext")),
+            ),
+            (
+                CodexAdapter(),
+                "thread_id",
+                "request_user_input",
+                "spawn_agent",
+                lambda role, model, prompt: {"agent_type": role, "model": model, "prompt": prompt},
+                lambda out: out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
+                lambda out: out == {},
+                lambda post: bool(post.get("hookSpecificOutput", {}).get("additionalContext")),
+            ),
+        ]
+
+        for adapter, id_key, q_tool, sub_tool, make_sub, is_denied, is_allowed, has_post_ctx in runtimes:
+            sid = f"dec-gate-{adapter.runtime}"
+            high_model = cfg.model_for_tier(adapter.runtime, "high")
+
+            # 1. Trivial binary confirmations WITHOUT recommendation markers -> ALLOWED
+            for pair in (("Yes", "No"), ("Approve", "Cancel"), ("Continue", "Stop"), ("Allow", "Deny"), ("Proceed", "Abort")):
+                ok_bin = adapter.handle_payload(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        id_key: sid,
+                        "tool_name": q_tool,
+                        "tool_input": {
+                            "questions": [
+                                {
+                                    "question": "Ready to proceed?",
+                                    "options": [{"label": pair[0]}, {"label": pair[1]}],
+                                }
+                            ]
+                        },
+                    },
+                    cfg=cfg,
+                )
+                self.assertTrue(is_allowed(ok_bin), f"{adapter.runtime} should allow trivial {pair}")
+
+            # 2. Trivial Yes/No WITH (Recommended) or ➡️ -> DENIED (<2 blind seats)
+            rec_bin = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {
+                        "questions": [
+                            {
+                                "question": "Proceed?",
+                                "options": [{"label": "Yes (Recommended)"}, {"label": "No"}],
+                            }
+                        ]
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(rec_bin), f"{adapter.runtime} must block (Recommended) without blind seats")
+
+            # 3. Substantive 2+ options or inline Option A/B -> DENIED (<2 blind seats)
+            opts_blocked = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {
+                        "questions": [
+                            {
+                                "question": "Which queue backend?",
+                                "options": [{"label": "Redis Streams"}, {"label": "SQS"}],
+                            }
+                        ]
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(opts_blocked))
+
+            inline_blocked = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {"question": "Pick Option A: Redis or Option B: SQS?"},
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(inline_blocked))
+
+            # 4. Leaked [decision-blind:] prompt -> DENIED and not recorded
+            leaked_dec = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": sub_tool,
+                    "tool_input": make_sub("analyst", high_model, "[decision-blind: role=analyst] ➡️ I recommend Redis."),
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(leaked_dec))
+            self.assertEqual(grill_mod.get_status(sid)["decision_blind_seats"], [])
+
+            # 5. Downgraded [decision-blind:] -> DENIED and not recorded
+            for bad_model in ("flash", "sonnet", "flash_lite", "haiku"):
+                bad_dec = adapter.handle_payload(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        id_key: sid,
+                        "tool_name": sub_tool,
+                        "tool_input": make_sub("analyst", bad_model, "[decision-blind: role=analyst] Compare queue backends."),
+                    },
+                    cfg=cfg,
+                )
+                self.assertTrue(is_denied(bad_dec))
+            self.assertEqual(grill_mod.get_status(sid)["decision_blind_seats"], [])
+
+            # 6. Dispatch 2 clean high-tier [decision-blind:] seats (analyst + engineer)
+            for role in ("analyst", "engineer"):
+                sub_ok = adapter.handle_payload(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        id_key: sid,
+                        "tool_name": sub_tool,
+                        "tool_input": make_sub(role, high_model, f"[decision-blind: role={role}] Evaluate queue backends for webhook retries."),
+                    },
+                    cfg=cfg,
+                )
+                self.assertTrue(is_allowed(sub_ok))
+            self.assertEqual(grill_mod.get_status(sid)["decision_blind_seats"], ["analyst", "engineer"])
+
+            # 7. Even with 2 blind seats, leaking their positions to user -> DENIED
+            leak_to_user = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {
+                        "questions": [
+                            {
+                                "question": "Analyst recommends Redis; which do you want?",
+                                "options": [{"label": "Redis"}, {"label": "SQS"}],
+                            }
+                        ]
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(leak_to_user))
+
+            # 8. Clean decision question -> ALLOWED
+            clean_dec_q = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {
+                        "questions": [
+                            {
+                                "question": "Which queue backend should we use? (Recommended)",
+                                "options": [{"label": "Redis Streams (Recommended)"}, {"label": "SQS"}],
+                            }
+                        ]
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_allowed(clean_dec_q))
+
+            # 9. PostToolUse clears decision_blind_seats and emits reveal reminder
+            post_dec = adapter.handle_payload(
+                {
+                    "hook_event_name": "PostToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {"questions": []},
+                    "tool_response": "SQS",
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(has_post_ctx(post_dec), f"{adapter.runtime} should emit PostToolUse reveal reminder")
+            self.assertEqual(grill_mod.get_status(sid)["decision_blind_seats"], [])
+
+            # 10. Next decision question is blocked again until 2 fresh blind seats run
+            next_blocked = adapter.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    id_key: sid,
+                    "tool_name": q_tool,
+                    "tool_input": {
+                        "questions": [
+                            {
+                                "question": "Which DB?",
+                                "options": [{"label": "Postgres"}, {"label": "SQLite"}],
+                            }
+                        ]
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(next_blocked))
+
+    def test_same_turn_round2_denial_and_no_double_advance_across_runtimes(self) -> None:
+        cfg = ThinOrchConfig(mode="enforce", grill_enabled=True, jev_mode="off")
+        runtimes = [
+            (
+                ClaudeCodeAdapter(),
+                "UserPromptSubmit",
+                "session_id",
+                "prompt",
+                "AskUserQuestion",
+                "Agent",
+                lambda r: {"subagent_type": "verify", "model": "opus", "prompt": f"[grill-questioner: round={r} role=verify] probe"},
+                lambda r, role: {"subagent_type": role, "model": "opus", "prompt": f"[grill-blind: round={r} role={role}] Evaluate independently."},
+                lambda out: out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
+                lambda out: out == {},
+                "block",
+            ),
+            (
+                CodexAdapter(),
+                "UserPromptSubmit",
+                "thread_id",
+                "prompt",
+                "request_user_input",
+                "spawn_agent",
+                lambda r: {"agent_type": "verify", "model": "gpt-5.4", "prompt": f"[grill-questioner: round={r} role=verify] probe"},
+                lambda r, role: {"agent_type": role, "model": "gpt-5.4", "prompt": f"[grill-blind: round={r} role={role}] Evaluate independently."},
+                lambda out: out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
+                lambda out: out == {},
+                "block",
+            ),
+            (
+                AntigravityAdapter(),
+                "PreInvocation",
+                "conversationId",
+                "lastUserInput",
+                "ask_question",
+                "invoke_subagent",
+                lambda r: {"TypeName": "verify", "Model": "inherit", "Prompt": f"[grill-questioner: round={r} role=verify] probe"},
+                lambda r, role: {"TypeName": role, "Model": "inherit", "Prompt": f"[grill-blind: round={r} role={role}] Evaluate independently."},
+                lambda out: out.get("decision") == "deny",
+                lambda out: out.get("decision") == "allow",
+                "continue",
+            ),
+        ]
+
+        for adapter, prompt_event, id_key, prompt_key, q_tool, sub_tool, make_q, make_b, is_denied, is_allowed, stop_decision in runtimes:
+            sid = f"same-turn-r2-{adapter.runtime}"
+            adapter.handle_payload(
+                {"hook_event_name": prompt_event, id_key: sid, prompt_key: "/grill-me on queue design"},
+                cfg=cfg,
+            )
+
+            # Complete Round 1 seats and Round 1 user question
+            adapter.handle_payload({"hook_event_name": "PreToolUse", id_key: sid, "tool_name": sub_tool, "tool_input": make_q(1)}, cfg=cfg)
+            adapter.handle_payload({"hook_event_name": "PreToolUse", id_key: sid, "tool_name": sub_tool, "tool_input": make_b(1, "analyst")}, cfg=cfg)
+            adapter.handle_payload({"hook_event_name": "PreToolUse", id_key: sid, "tool_name": sub_tool, "tool_input": make_b(1, "engineer")}, cfg=cfg)
+            self.assertTrue(is_allowed(adapter.handle_payload({"hook_event_name": "PreToolUse", id_key: sid, "tool_name": q_tool, "tool_input": {"questions": []}}, cfg=cfg)))
+
+            # PostToolUse advances round to 2 and clears Round 1 seats immediately
+            adapter.handle_payload(
+                {"hook_event_name": "PostToolUse", id_key: sid, "tool_name": q_tool, "tool_input": {"questions": []}, "tool_response": "99.9% SLA"},
+                cfg=cfg,
+            )
+            st_post = grill_mod.get_status(sid)
+            self.assertEqual(st_post["round"], 2)
+            self.assertEqual(st_post["completed_roles"], [])
+            self.assertEqual(st_post["completed_blind_seats"], [])
+
+            # Same-turn second question call MUST be DENIED until fresh Round 2 seats run
+            same_turn_q2 = adapter.handle_payload(
+                {"hook_event_name": "PreToolUse", id_key: sid, "tool_name": q_tool, "tool_input": {"questions": []}},
+                cfg=cfg,
+            )
+            self.assertTrue(is_denied(same_turn_q2), f"{adapter.runtime} must deny same-turn Round 2 {q_tool}")
+
+            # Next turn UserPromptSubmit / PreInvocation must NOT double-advance round (stays on Round 2)
+            turn2 = adapter.handle_payload(
+                {"hook_event_name": prompt_event, id_key: sid, prompt_key: "Continue with Round 2"},
+                cfg=cfg,
+            )
+            self.assertTrue(turn2)
+            st_turn2 = grill_mod.get_status(sid)
+            self.assertEqual(st_turn2["round"], 2)
+            self.assertFalse(st_turn2["asked_user"])
+
+            # Stop valve still blocks plain-text questions on Round 2 once, then safety valve fires
+            stop1 = adapter.handle_payload(
+                {"hook_event_name": "Stop", id_key: sid, "last_assistant_message": "What retention window do you want?"},
+                cfg=cfg,
+            )
+            self.assertEqual(stop1.get("decision"), stop_decision)
+            stop2 = adapter.handle_payload(
+                {"hook_event_name": "Stop", id_key: sid, "last_assistant_message": "What retention window do you want?"},
+                cfg=cfg,
+            )
+            self.assertEqual(stop2, {})
+
+    def test_blind_leak_markdown_bold_recommended_clause_internal_and_panel_leaks(self) -> None:
+        # All 9+ markdown-bold, Recommended:, mid-sentence rec, and clause-internal user-answer cases
+        leak_cases = [
+            "Which backend fits best?\n**Options**:\n- Redis\n- SQS",
+            "Which backend fits best?\n**Choices**:\n- Postgres\n- SQLite",
+            "Which auth method fits best?\n**Alternatives**:\n- Magic links\n- Passkeys",
+            "Which backend fits best?\n**Recommendation**: Use Redis Streams.",
+            "Which backend fits best?\n**Recommended**: Redis Streams.",
+            "Which backend fits best?\nRecommended: Redis Streams.",
+            "Which backend fits best?\n**Main-agent pick**: Redis Streams.",
+            "Which backend fits best?\n**User answered**: 99.9% SLA.",
+            "Context: the user said they want low latency. Which backend fits best?",
+            "Since the user chose Postgres. Which indexing strategy fits best?",
+            "Given that user answered 99.9% SLA, what failover design fits?",
+            "For this workload, I recommend Redis. What tradeoffs exist?",
+            "Which backend fits best?\n__Options__:\n- Redis\n- SQS",
+            "Which backend fits best?\n__Recommended__: Redis Streams.",
+        ]
+        for raw in leak_cases:
+            leaks = grill_mod.detect_blind_leak(raw)
+            self.assertTrue(leaks, f"Expected detect_blind_leak to catch {raw!r}")
+            cleaned = grill_mod.sanitize_question_blind(raw)
+            self.assertEqual(
+                grill_mod.detect_blind_leak(cleaned),
+                [],
+                f"Expected clean sanitized output for {raw!r}, got {cleaned!r}",
+            )
+
+        # Decision gate must trigger on Recommended: and markdown-bold recommendation/options headers
+        for q_text in (
+            "**Recommendation**: Use Redis.",
+            "**Recommended**: Use Redis.",
+            "Recommended: Use Redis.",
+            "**Main-agent pick**: Redis",
+            "**Options**:\n- Redis\n- SQS",
+            "**Choices**:\n- A\n- B",
+            "**Alternatives**:\n- A\n- B",
+        ):
+            trig, _ = grill_mod.should_trigger_decision_gate({"question": q_text})
+            self.assertTrue(trig, f"Expected decision gate to trigger for {q_text!r}")
+
+        # Panel leak detection: curly apostrophes, numbered roles/seats, optional adverbs
+        panel_leaks = [
+            "Verify\u2019s position is to keep the monolith.",
+            "The panel\u2019s verdict is SQLite.",
+            "Seat 1\u2019s pick is Redis.",
+            "Analyst 1 recommends Postgres.",
+            "Seat 1 recommends Redis.",
+            "Analyst strongly recommends Postgres.",
+            "Analyst 1 strongly recommends Postgres.",
+            "Seat 1 strongly recommends Redis.",
+            "The panel strongly recommends Redis.",
+            "Seat 2: use SQS.",
+            "Analyst 2: use Postgres.",
+        ]
+        for sample in panel_leaks:
+            self.assertTrue(
+                grill_mod.detect_panel_leak_to_user(sample),
+                f"Expected detect_panel_leak_to_user to catch {sample!r}",
+            )
+        self.assertEqual(
+            grill_mod.detect_panel_leak_to_user("Can a passenger change seat 1 to seat 2?"),
+            [],
+        )
+
+    def test_non_high_subagent_type_cannot_bypass_via_grill_tag_role(self) -> None:
+        cfg = ThinOrchConfig(mode="enforce", grill_enabled=True, jev_mode="off")
+        cc = ClaudeCodeAdapter()
+        sid = "non-high-override-cc"
+        cc.handle_payload(
+            {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "/grill-me on storage"},
+            cfg=cfg,
+        )
+
+        for non_high in ("builder", "finder", "recon", "scout", "browser", "image-generator"):
+            out = cc.handle_payload(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sid,
+                    "tool_name": "Agent",
+                    "tool_input": {
+                        "subagent_type": non_high,
+                        "model": "opus",
+                        "prompt": "[grill-blind: round=1 role=analyst] Evaluate storage independently.",
+                    },
+                },
+                cfg=cfg,
+            )
+            self.assertEqual(
+                out.get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+                f"Expected non-high subagent_type={non_high!r} to be denied",
+            )
+
+        st = grill_mod.get_status(sid)
+        self.assertEqual(st["completed_roles"], [])
+        self.assertEqual(st["completed_blind_seats"], [])
+        self.assertEqual(st["decision_blind_seats"], [])
+
+        # Also verify non-grill decision gate rejects non-high TypeName/agent_type override
+        cx = CodexAdapter()
+        cx_sid = "non-high-override-cx"
+        out_cx = cx.handle_payload(
+            {
+                "hook_event_name": "PreToolUse",
+                "thread_id": cx_sid,
+                "tool_name": "spawn_agent",
+                "tool_input": {
+                    "agent_type": "scout",
+                    "model": "gpt-5.4",
+                    "prompt": "[decision-blind: role=analyst] Evaluate queue backends.",
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(out_cx.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+        self.assertEqual(grill_mod.get_status(cx_sid)["decision_blind_seats"], [])
+
+    def test_warn_mode_grill_subagent_resets_inline_counters(self) -> None:
+        cfg = ThinOrchConfig(mode="warn", grill_enabled=True, jev_mode="off", max_inline_calls=2)
+        cc = ClaudeCodeAdapter()
+        sid = "warn-reset-cc"
+        cc.handle_payload(
+            {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "/grill-me on auth"},
+            cfg=cfg,
+        )
+        # Perform 2 inline calls so inline_calls == 2
+        for idx in range(2):
+            cc.handle_payload(
+                {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": f"echo {idx}"}},
+                cfg=cfg,
+            )
+            cc.handle_payload(
+                {"hook_event_name": "PostToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": f"echo {idx}"}, "tool_response": "ok"},
+                cfg=cfg,
+            )
+        self.assertEqual(read_state(sid)["inline_calls"], 2)
+
+        # Dispatch subagent that triggers grill warn (blind leak in warn mode)
+        warn_out = cc.handle_payload(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "tool_name": "Agent",
+                "tool_input": {
+                    "subagent_type": "analyst",
+                    "model": "opus",
+                    "prompt": "[grill-blind: round=1 role=analyst] Options:\n- OAuth2\n- Cookies",
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertNotIn("permissionDecision", warn_out.get("hookSpecificOutput", {}))
+        self.assertIn("blind-seat leak", warn_out.get("hookSpecificOutput", {}).get("additionalContext", ""))
+        st_after = read_state(sid)
+        self.assertEqual(st_after["inline_calls"], 0)
+        self.assertEqual(st_after["inline_tokens"], 0)
 
 
 class TestDetachedDailyLogStopHook(unittest.TestCase, _IsolatedEnvMixin):

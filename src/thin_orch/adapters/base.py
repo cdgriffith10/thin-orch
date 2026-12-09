@@ -246,6 +246,17 @@ class BaseAdapter:
     ) -> dict[str, Any]:
         return self.handle_user_prompt_submit(payload, cfg)
 
+    def _claim_warn_nudge(self, session_key: str) -> bool:
+        """Atomically claim the per-turn advisory warn slot; return False if already nudged."""
+
+        def _mutate(st: dict[str, Any]) -> bool:
+            if st.get("warn_nudged_this_turn"):
+                return False
+            st["warn_nudged_this_turn"] = True
+            return True
+
+        return bool(update_state(session_key, _mutate))
+
     def handle_pre_tool_use(
         self, payload: dict[str, Any], cfg: ThinOrchConfig
     ) -> dict[str, Any]:
@@ -266,6 +277,11 @@ class BaseAdapter:
             cfg=cfg,
         )
         if web_dec is not None:
+            web_action = web_dec.action
+            web_reason_code = web_dec.reason_code
+            if web_dec.action == "warn" and not self._claim_warn_nudge(skey):
+                web_action = "allow"
+                web_reason_code = "warn_already_nudged"
             emit_event(
                 "pre_tool_use",
                 runtime=self.runtime,
@@ -274,16 +290,16 @@ class BaseAdapter:
                     "tool_name": tool_name,
                     "is_subagent": is_sub,
                     "agent_role": agent_role,
-                    "decision": web_dec.action,
-                    "reason_code": web_dec.reason_code,
+                    "decision": web_action,
+                    "reason_code": web_reason_code,
                     "inline_calls": int(st.get("inline_calls") or 0),
                     "inline_tokens": int(st.get("inline_tokens") or 0),
                 },
                 cfg=cfg,
             )
-            if web_dec.action == "deny":
+            if web_action == "deny":
                 return self.format_pre_deny(web_dec.reason)
-            if web_dec.action == "warn":
+            if web_action == "warn":
                 return self.format_pre_warn(web_dec.reason)
             return self.format_pre_allow()
 
@@ -304,7 +320,7 @@ class BaseAdapter:
             if deny_hash:
                 update_state(skey, lambda s: record_denied_hash(s, deny_hash))
 
-            grill_pre_tool_use(
+            grill_dec = grill_pre_tool_use(
                 skey,
                 tool_name,
                 tool_input,
@@ -313,6 +329,25 @@ class BaseAdapter:
                 cfg=cfg,
                 runtime=self.runtime,
             )
+
+            dispatch_decision = (
+                grill_dec.action
+                if dec.action != "deny" and grill_dec is not None
+                else dec.action
+            )
+            dispatch_reason_code = (
+                grill_dec.reason_code
+                if dec.action != "deny" and grill_dec is not None
+                else dec.reason_code
+            )
+            warn_claimed = False
+            if dec.action == "warn" and (
+                grill_dec is None or grill_dec.action not in ("deny", "warn")
+            ):
+                warn_claimed = self._claim_warn_nudge(skey)
+                if not warn_claimed:
+                    dispatch_decision = "allow"
+                    dispatch_reason_code = "warn_already_nudged"
 
             emit_event(
                 "subagent_dispatch",
@@ -323,14 +358,21 @@ class BaseAdapter:
                     "requested_model": req_model,
                     "routed_model": dec.recommended_model or req_model,
                     "tier": dec.target_tier,
-                    "decision": dec.action,
-                    "reason_code": dec.reason_code,
+                    "decision": dispatch_decision,
+                    "reason_code": dispatch_reason_code,
                 },
                 cfg=cfg,
             )
 
             if dec.action == "deny":
                 return self.format_pre_deny(dec.reason)
+            if grill_dec is not None:
+                if grill_dec.action == "deny":
+                    return self.format_pre_deny(grill_dec.reason)
+                if grill_dec.action == "warn":
+                    if not is_sub:
+                        update_state(skey, reset_inline_counters)
+                    return self.format_pre_warn(grill_dec.reason)
 
             # Allowed subagent dispatch resets Main's bounded inline counters immediately.
             if not is_sub:
@@ -339,7 +381,9 @@ class BaseAdapter:
             if dec.action == "rewrite_model" and isinstance(tool_input, dict):
                 return self.format_pre_rewrite(tool_input, dec.recommended_model, dec.reason)
             if dec.action == "warn":
-                return self.format_pre_warn(dec.reason)
+                if warn_claimed:
+                    return self.format_pre_warn(dec.reason)
+                return self.format_pre_allow()
             return self.format_pre_allow()
 
         # Grill PreToolUse gate (user-question tools require completed high-tier grill seat)
@@ -388,6 +432,12 @@ class BaseAdapter:
         if pf_dec is not None:
             if pf_hash:
                 update_state(skey, lambda s: record_denied_hash(s, pf_hash))
+            pf_action = pf_dec.action
+            pf_reason_code = pf_dec.reason_code
+            warn_suppressed = pf_dec.action == "warn" and not self._claim_warn_nudge(skey)
+            if warn_suppressed:
+                pf_action = "allow"
+                pf_reason_code = "warn_already_nudged"
             emit_event(
                 "pre_tool_use",
                 runtime=self.runtime,
@@ -395,16 +445,18 @@ class BaseAdapter:
                 data={
                     "tool_name": tool_name,
                     "is_subagent": is_sub,
-                    "decision": pf_dec.action,
-                    "reason_code": pf_dec.reason_code,
+                    "decision": pf_action,
+                    "reason_code": pf_reason_code,
                     "est_tokens": pf_tokens,
                 },
                 cfg=cfg,
             )
-            if pf_dec.action == "deny":
+            if pf_action == "deny":
                 return self.format_pre_deny(pf_dec.reason)
-            if pf_dec.action == "warn":
+            if pf_action == "warn":
                 return self.format_pre_warn(pf_dec.reason)
+            if warn_suppressed:
+                return self.format_pre_allow()
 
         # P1: Atomic Bounded Inline Gate (reserves inline_calls in PreToolUse under lock)
         dec, cur_calls, cur_tokens = evaluate_and_reserve_inline_gate(
@@ -449,7 +501,7 @@ class BaseAdapter:
         st_before = read_state(skey)
         is_sub, _ = self.detect_subagent(payload, st_before)
 
-        grill_post_tool_use(
+        post_notice = grill_post_tool_use(
             skey,
             tool_name,
             tool_input,
@@ -467,6 +519,8 @@ class BaseAdapter:
             return {}
 
         if is_control_plane_exempt(tool_name, tool_input, cfg, control_dirs=control_dirs):
+            if post_notice:
+                return self.format_post_warn(post_notice)
             return {}
 
         est = estimate_tokens(

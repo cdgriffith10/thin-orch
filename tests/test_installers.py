@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from thin_orch.cli import main
+from thin_orch.installers.claude_code import ClaudeCodeInstaller
 
 
 class TestInstallersIsolatedHome(unittest.TestCase):
@@ -143,6 +146,125 @@ class TestInstallersIsolatedHome(unittest.TestCase):
             for h in grp["hooks"]
         ]
         self.assertEqual(codex_cmds, ["python3 user_codex.py"])
+        self.assertEqual(list((self.home / ".claude" / "agents").glob("*.md.bak-*")), [])
+
+    def test_claude_dry_run_idempotent_status_runtime_and_bak_cleanup(self) -> None:
+        # Pre-existing user recon.md that will be overwritten with --force and backed up
+        user_recon = self.home / ".claude" / "agents" / "recon.md"
+        user_recon.write_text("# User custom recon\n", encoding="utf-8")
+
+        # dry_run before install reports pending changes without writing
+        pre_dry = ClaudeCodeInstaller().install(dry_run=True)
+        self.assertGreater(len(pre_dry["changed"]), 0)
+        self.assertIn(str(self.home / ".claude" / "CLAUDE.md"), pre_dry["changed"])
+        self.assertNotIn("thin-orch:begin", (self.home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"))
+
+        # Install with --force -> creates recon.md.bak-* for user's original recon.md
+        self.assertEqual(main(["install", "--runtime", "claude", "--force"]), 0)
+        recon_baks = list((self.home / ".claude" / "agents").glob("recon.md.bak-*"))
+        self.assertEqual(len(recon_baks), 1)
+        # Seed a stale managed backup too (simulating an earlier upgrade/uninstall)
+        stale_bak = self.home / ".claude" / "agents" / "builder.md.bak-20260101-000000"
+        stale_bak.write_text("# old\n\n<!-- thin-orch:managed -->\n", encoding="utf-8")
+
+        # Idempotent dry-run after install reports 0 changes
+        post_dry = ClaudeCodeInstaller().install(dry_run=True)
+        self.assertEqual(post_dry["changed"], [])
+        dry_buf = io.StringIO()
+        with redirect_stdout(dry_buf):
+            self.assertEqual(main(["install", "--runtime", "claude", "--dry-run"]), 0)
+        self.assertIn("0 would change", dry_buf.getvalue())
+
+        # `thin-orch status --runtime claude --json` filters strictly to claude_code
+        st_buf = io.StringIO()
+        with redirect_stdout(st_buf):
+            self.assertEqual(main(["status", "--runtime", "claude", "--json"]), 0)
+        st_json = json.loads(st_buf.getvalue())
+        self.assertEqual([rt["runtime"] for rt in st_json["runtimes"]], ["claude_code"])
+        self.assertTrue(st_json["runtimes"][0]["installed"])
+
+        # Text `status --runtime claude` works as well
+        txt_buf = io.StringIO()
+        with redirect_stdout(txt_buf):
+            self.assertEqual(main(["status", "--runtime", "claude"]), 0)
+        self.assertIn("claude_code: installed", txt_buf.getvalue())
+        self.assertNotIn("codex:", txt_buf.getvalue())
+
+        # Uninstall restores user's original recon.md, removes managed agents, and leaves zero .md.bak-* clutter
+        self.assertEqual(main(["uninstall", "--runtime", "claude"]), 0)
+        self.assertTrue(user_recon.is_file())
+        self.assertEqual(user_recon.read_text(encoding="utf-8"), "# User custom recon\n")
+        self.assertFalse((self.home / ".claude" / "agents" / "builder.md").exists())
+        self.assertTrue((self.home / ".claude" / "agents" / "custom.md").is_file())
+        self.assertEqual(list((self.home / ".claude" / "agents").glob("*.md.bak-*")), [])
+
+    def test_uninstall_preserves_unrelated_and_customized_files_and_sorts_collisions(self) -> None:
+        from thin_orch.installers.claude_code import _sentinel_block_needs_update
+        from thin_orch.installers.common import SENTINEL_BEGIN, SENTINEL_END
+
+        agents_dir = self.home / ".claude" / "agents"
+        custom_bak = agents_dir / "custom.md.bak-20250101-120000"
+        custom_bak.write_text("user custom backup\n", encoding="utf-8")
+        manual_bak = agents_dir / "recon.md.bak-manual"
+        manual_bak.write_text("manual recon backup\n", encoding="utf-8")
+
+        # Install Claude Code
+        self.assertEqual(main(["install", "--runtime", "claude"]), 0)
+
+        # Seed same-second numeric collision backups for builder.md (-2 vs -10)
+        (agents_dir / "builder.md.bak-20260101-120000-2").write_text("older v2\n", encoding="utf-8")
+        (agents_dir / "builder.md.bak-20260101-120000-10").write_text("newest v10\n", encoding="utf-8")
+
+        # User edits recon.md after install without removing MANAGED_MD_MARKER
+        recon_path = agents_dir / "recon.md"
+        edited_recon = recon_path.read_text(encoding="utf-8") + "\n# User post-install customization\n"
+        recon_path.write_text(edited_recon, encoding="utf-8")
+        recon_user_bak = agents_dir / "recon.md.bak-20260101-120000"
+        recon_user_bak.write_text("pre-install recon\n", encoding="utf-8")
+        recon_managed_bak = agents_dir / "recon.md.bak-20260101-120001"
+        recon_managed_bak.write_text("old template\n\n<!-- thin-orch:managed -->\n", encoding="utf-8")
+
+        res = ClaudeCodeInstaller().uninstall()
+        self.assertTrue(custom_bak.is_file())
+        self.assertTrue(manual_bak.is_file())
+        self.assertTrue(recon_path.is_file())
+        self.assertEqual(recon_path.read_text(encoding="utf-8"), edited_recon)
+        self.assertTrue(recon_user_bak.is_file())
+        self.assertFalse(recon_managed_bak.exists())
+        self.assertTrue(any("recon.md" in n for n in res["notes"]))
+
+        # builder.md restores -10 (not -2) and removes its timestamped backups
+        self.assertEqual((agents_dir / "builder.md").read_text(encoding="utf-8"), "newest v10\n")
+        self.assertFalse((agents_dir / "builder.md.bak-20260101-120000-2").exists())
+        self.assertFalse((agents_dir / "builder.md.bak-20260101-120000-10").exists())
+
+        # uninstall --dry-run on CLAUDE.md without sentinel does not claim sentinel removal
+        claude_md = self.home / ".claude" / "CLAUDE.md"
+        claude_md.write_text("# Pure user rules\n", encoding="utf-8")
+        dry_res = ClaudeCodeInstaller().uninstall(dry_run=True)
+        self.assertNotIn(f"{claude_md}#sentinel", dry_res["removed"])
+
+        # Reversed sentinels in CLAUDE.md do not raise ValueError in _sentinel_block_needs_update
+        claude_md.write_text(f"{SENTINEL_END}\n{SENTINEL_BEGIN}\n", encoding="utf-8")
+        self.assertTrue(_sentinel_block_needs_update(claude_md, "rules"))
+
+    def test_status_deduplicates_alias_and_repeated_runtimes(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["status", "--runtime", "claude", "--runtime", "claude_code", "--runtime", "claude", "--json"]),
+                0,
+            )
+        data = json.loads(buf.getvalue())
+        self.assertEqual([rt["runtime"] for rt in data["runtimes"]], ["claude_code"])
+
+        txt_buf = io.StringIO()
+        with redirect_stdout(txt_buf):
+            self.assertEqual(
+                main(["status", "--runtime", "claude", "--runtime", "claude_code"]),
+                0,
+            )
+        self.assertEqual(txt_buf.getvalue().count("claude_code:"), 1)
 
 
 if __name__ == "__main__":

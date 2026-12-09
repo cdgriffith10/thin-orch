@@ -191,7 +191,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 events = sum(1 for line in fh if line.strip())
         except Exception:
             events = 0
-    runtimes = [inst.status() for inst in get_installers(["all"])]
+    targets = getattr(args, "runtime", None) or ["all"]
+    seen_runtimes: set[str] = set()
+    unique_installers = []
+    for inst in get_installers(targets):
+        if inst.runtime not in seen_runtimes:
+            seen_runtimes.add(inst.runtime)
+            unique_installers.append(inst)
+    runtimes = [inst.status() for inst in unique_installers]
     payload = {
         "mode": cfg.mode,
         "delegation_level": cfg.delegation_level,
@@ -536,6 +543,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_st = sub.add_parser("status", help="Show active policy thresholds and runtime installation status.")
+    p_st.add_argument(
+        "--runtime",
+        action="append",
+        choices=RUNTIME_CHOICES,
+        help="Target runtime(s) (defaults to all).",
+    )
     p_st.add_argument("--json", action="store_true", help="Output JSON.")
     p_st.set_defaults(func=_cmd_status)
 
