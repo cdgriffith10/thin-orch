@@ -48,11 +48,13 @@ def _default_state() -> dict[str, Any]:
         "inline_tokens": 0,
         "denied_hashes": [],
         "last_user_prompt": "",
+        "last_user_turn_prompt_hash": "",
         "is_subagent": False,
         "agent_role": "",
         "last_reset_at": 0.0,
         "total_spills": 0,
         "total_denies": 0,
+        "warn_nudged_this_turn": False,
     }
 
 

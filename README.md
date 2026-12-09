@@ -62,12 +62,41 @@ python3 install.py                  # installs Antigravity, Claude Code, and Cod
 ./bin/thin-orch doctor
 ./bin/thin-orch status
 
+# Optionally mute Antigravity builtin skills (keeps generative_ui by default):
+./bin/thin-orch mute-builtins --status
+./bin/thin-orch mute-builtins
+# Or during install: ./bin/thin-orch install --runtime antigravity --mute-builtins
+
 # Tune delegation aggressiveness (0.0 = fewer agents / stay inline -> 1.0 = maximum delegation):
 ./bin/thin-orch tune --show
 ./bin/thin-orch tune 0.8
 
 # Remove only thin-orch entries (preserves all existing user hooks & config):
 ./bin/thin-orch uninstall
+```
+
+---
+
+## Multi-Runtime Starting Token Overhead & Antigravity Builtin Skill Muting (`thin-orch mute-builtins`)
+
+Different agent runtimes start Main with very different baseline prompt sizes:
+
+- **Claude Code:** Starts lean out of the box (no large built-in skill catalog auto-mounted into Main's prompt).
+- **OpenAI Codex:** Supported as a separate runtime (`~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/agents/*.toml`) with `[features] codex_hooks = true`.
+- **Antigravity:** Auto-mounts 13+ built-in skills plus global skills into Main's `<skills>` prompt on every turn.
+
+Antigravity loads `~/.gemini/config/skills/<name>/SKILL.md` (Priority 3) ahead of `~/.gemini/antigravity/builtin/skills/<name>/SKILL.md` (Priority 4). `thin-orch mute-builtins` writes minimal Priority-3 stubs with `disable-model-invocation: true` (removing ~1,300–1,400 tokens/turn of builtin skill metadata from Main's prompt):
+
+- **Preserves slash commands when useful:** Interactive builtins (`plugin`, `automation`, etc.) omit `disable-slash-command: true`, so `/plugin` and `/automation` still work manually while costing 0 startup tokens. Legacy/internal builtins (`migrate-workflows`, `swarm_pane`, `swarm_monitor`, `ui-plugin-navigation`, `conversations`) set `disable-slash-command: true` too.
+- **Safe & reversible:** Every created/adopted stub includes `<!-- managed-by: thin-orch mute-builtins -->`. `--unmute` only deletes `thin-orch`-managed stubs and never touches user-authored skills.
+- **Dynamic discovery + mismatches:** Scans `~/.gemini/antigravity/builtin/skills/*/SKILL.md` (matching each stub folder to frontmatter `name:`, e.g. `antigravity_guide` -> `antigravity-guide`, and skipping builtins that already set `disable-model-invocation: true` such as `swarm`). Falls back to the built-in known list if the builtin folder is absent.
+
+```bash
+./bin/thin-orch mute-builtins --status           # inspect muted, unmuted, and adoptable skills
+./bin/thin-orch mute-builtins --dry-run          # preview stubs without writing
+./bin/thin-orch mute-builtins                    # mute all active builtins except generative_ui
+./bin/thin-orch mute-builtins --keep generative_ui,plugin
+./bin/thin-orch mute-builtins --unmute           # remove only thin-orch managed stubs
 ```
 
 ---

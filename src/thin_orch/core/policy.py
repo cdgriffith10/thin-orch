@@ -583,6 +583,11 @@ def evaluate_and_reserve_inline_gate(
             if deny_hash:
                 record_denied_hash(st, deny_hash)
             return dec, cur_calls, cur_tokens
+        if dec.action == "warn":
+            if st.get("warn_nudged_this_turn"):
+                dec = PolicyDecision(action="allow", reason_code="warn_already_nudged")
+            else:
+                st["warn_nudged_this_turn"] = True
         new_calls = reserve_inline_call(st)
         return dec, new_calls, cur_tokens
 

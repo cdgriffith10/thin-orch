@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from thin_orch.core.config import home_dir
+from thin_orch.installers.antigravity_builtins import builtin_mute_status
 from thin_orch.installers.common import (
     is_managed_hook_command,
     resolve_thin_orch_cmd,
@@ -104,10 +105,13 @@ class AntigravityInstaller:
             and (pdir / "rules" / "AGENTS.md").is_file()
         )
         ok = files_ok and hooks_ok
+        mute_st = builtin_mute_status()
         return {
             "runtime": self.runtime,
             "installed": ok,
             "path": str(pdir),
             "hooks_registered": hooks_ok,
             "registered_events": registered_events,
+            "muted_builtins_count": len(mute_st.muted),
+            "muted_builtins": list(mute_st.muted),
         }

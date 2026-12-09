@@ -34,6 +34,12 @@ from thin_orch.core.grill import (
 from thin_orch.core.state import state_dir
 from thin_orch.core.telemetry import telemetry_path
 from thin_orch.installers import get_installers
+from thin_orch.installers.antigravity_builtins import (
+    DEFAULT_KEEP,
+    builtin_mute_status,
+    mute_builtins,
+    unmute_builtins,
+)
 
 RUNTIME_CHOICES = ["antigravity", "claude_code", "claude", "codex", "all"]
 SINGLE_RUNTIME_CHOICES = ["antigravity", "claude_code", "claude", "codex"]
@@ -70,11 +76,19 @@ def _cmd_install(args: argparse.Namespace) -> int:
     if not args.dry_run:
         save_default_config(overwrite=False)
         _apply_install_mode(args.mode, dry_run=args.dry_run)
-    results = []
-    for inst in get_installers(args.runtime):
-        results.append(inst.install(dry_run=args.dry_run, force=args.force))
+    installers = get_installers(args.runtime)
+    results = [inst.install(dry_run=args.dry_run, force=args.force) for inst in installers]
+    mute_res = None
+    if getattr(args, "mute_builtins", False) and any(
+        inst.runtime == "antigravity" for inst in installers
+    ):
+        mute_res = mute_builtins(dry_run=args.dry_run)
+
     if args.json:
-        print(json.dumps({"results": results}, indent=2))
+        payload: dict[str, Any] = {"results": results}
+        if mute_res is not None:
+            payload["muted_builtins"] = mute_res.to_dict()
+        print(json.dumps(payload, indent=2))
     else:
         for res in results:
             changed = res.get("changed") or []
@@ -82,6 +96,8 @@ def _cmd_install(args: argparse.Namespace) -> int:
             print(f"[{res['runtime']}] installed ({len(changed)} {label})")
             for p in changed:
                 print(f"  - {p}")
+        if mute_res is not None:
+            _print_mute_result(mute_res)
     return 0
 
 
@@ -352,6 +368,96 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return adapter.run_stdio()
 
 
+def _split_csv_items(raw_items: list[str] | None) -> list[str] | None:
+    if raw_items is None:
+        return None
+    out: list[str] = []
+    for item in raw_items:
+        for part in item.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
+
+
+def _print_mute_result(res: Any) -> None:
+    prefix = "dry-run " if res.dry_run else ""
+    muted_cnt = len(res.muted) + len(res.adopted) + len(res.unchanged)
+    print(
+        f"[antigravity] {prefix}mute-builtins: {muted_cnt} muted "
+        f"(new={len(res.muted)}, adopted={len(res.adopted)}, unchanged={len(res.unchanged)}, "
+        f"kept={len(res.kept)}, already_disabled={len(res.skipped_already_disabled)}, "
+        f"user_skipped={len(res.skipped_user_skills)})"
+    )
+    if res.muted:
+        print(f"  muted: {', '.join(res.muted)}")
+    if res.adopted:
+        print(f"  adopted: {', '.join(res.adopted)}")
+    if res.kept:
+        print(f"  kept: {', '.join(res.kept)}")
+    if res.skipped_already_disabled:
+        print(f"  already_disabled: {', '.join(res.skipped_already_disabled)}")
+    if res.skipped_user_skills:
+        print(f"  skipped_user_skills: {', '.join(res.skipped_user_skills)}")
+    if res.mismatches:
+        pairs = [f"{m.dir_name}->{m.skill_name}" for m in res.mismatches]
+        print(f"  dir_name_mismatches: {', '.join(pairs)}")
+
+
+def _cmd_mute_builtins(args: argparse.Namespace) -> int:
+    skills = _split_csv_items(args.skills)
+    if args.status:
+        st = builtin_mute_status()
+        if args.json:
+            print(json.dumps(st.to_dict(), indent=2))
+        else:
+            src = "fallback_known_list" if st.fallback_used else str(st.builtin_skills_dir)
+            print(f"[antigravity] builtin-mute status (source={src}, discovered={st.total_discovered})")
+            print(f"  config_skills_dir: {st.config_skills_dir}")
+            print(f"  muted ({len(st.muted)}): {', '.join(st.muted) or 'none'}")
+            if st.adoptable:
+                print(f"  adoptable ({len(st.adoptable)}): {', '.join(st.adoptable)}")
+            print(f"  unmuted ({len(st.unmuted)}): {', '.join(st.unmuted) or 'none'}")
+            if st.already_disabled_in_builtin:
+                print(
+                    f"  already_disabled ({len(st.already_disabled_in_builtin)}): "
+                    f"{', '.join(st.already_disabled_in_builtin)}"
+                )
+            if st.user_custom_skills:
+                print(f"  user_custom_skills ({len(st.user_custom_skills)}): {', '.join(st.user_custom_skills)}")
+            if st.mismatches:
+                pairs = [f"{m.dir_name}->{m.skill_name}" for m in st.mismatches]
+                print(f"  dir_name_mismatches: {', '.join(pairs)}")
+        return 0
+
+    if args.unmute:
+        ures = unmute_builtins(skills=skills, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(ures.to_dict(), indent=2))
+        else:
+            prefix = "would remove" if ures.dry_run else "removed"
+            print(
+                f"[antigravity] unmute-builtins: {len(ures.removed)} {prefix}, "
+                f"{len(ures.skipped_unmanaged)} unmanaged skipped, "
+                f"{len(ures.not_found)} not found"
+            )
+            if ures.removed:
+                print(f"  {prefix}: {', '.join(ures.removed)}")
+            if ures.skipped_unmanaged:
+                print(f"  skipped_unmanaged: {', '.join(ures.skipped_unmanaged)}")
+        return 0
+
+    keep_raw = _split_csv_items(args.keep)
+    if keep_raw is not None and keep_raw == ["none"]:
+        keep_raw = []
+    mres = mute_builtins(keep=keep_raw, skills=skills, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(mres.to_dict(), indent=2))
+    else:
+        _print_mute_result(mres)
+    return 0
+
+
 def _cmd_wrap(args: argparse.Namespace) -> int:
     cmd = list(args.cmd or [])
     if cmd and cmd[0] == "--":
@@ -400,6 +506,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_inst.add_argument("--dry-run", action="store_true", help="Preview changes without writing.")
     p_inst.add_argument("--force", action="store_true", help="Overwrite existing agent templates.")
+    p_inst.add_argument(
+        "--mute-builtins",
+        action="store_true",
+        help="Mute noisy Antigravity builtin skills in ~/.gemini/config/skills/ (when targeting antigravity).",
+    )
     p_inst.add_argument("--json", action="store_true", help="Output JSON.")
     p_inst.set_defaults(func=_cmd_install)
 
@@ -510,6 +621,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wr.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute after --.")
     p_wr.set_defaults(func=_cmd_wrap)
+
+    p_mb = sub.add_parser(
+        "mute-builtins",
+        help="Mute/unmute Antigravity builtin skills via Priority-3 stubs in ~/.gemini/config/skills/.",
+    )
+    p_mb.add_argument(
+        "--keep",
+        action="extend",
+        nargs="+",
+        default=None,
+        help=(
+            f"Builtin skill(s) to keep active (repeatable or comma-separated; "
+            f"default {', '.join(DEFAULT_KEEP)} when --skills is omitted; pass 'none' to mute all)."
+        ),
+    )
+    p_mb.add_argument(
+        "--skills",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="Explicit builtin skill name(s) to mute/unmute (repeatable or comma-separated).",
+    )
+    p_mb.add_argument("--unmute", action="store_true", help="Remove only thin-orch managed mute stubs.")
+    p_mb.add_argument("--status", action="store_true", help="Show current builtin mute status.")
+    p_mb.add_argument("--dry-run", action="store_true", help="Preview changes without writing or deleting.")
+    p_mb.add_argument("--json", action="store_true", help="Output JSON.")
+    p_mb.set_defaults(func=_cmd_mute_builtins)
 
     return parser
 

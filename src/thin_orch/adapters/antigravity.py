@@ -99,8 +99,10 @@ class AntigravityAdapter(BaseAdapter):
 
             def _mut(st: dict[str, Any]) -> None:
                 reset_inline_counters(st)
+                st["warn_nudged_this_turn"] = False
                 if prompt:
                     st["last_user_prompt"] = prompt[:4000]
+                    st["last_user_turn_prompt_hash"] = new_hash
                 if new_hash and st.get("last_dispatched_prompt_hash") != new_hash:
                     st["last_dispatched_prompt_hash"] = ""
 
@@ -117,7 +119,9 @@ class AntigravityAdapter(BaseAdapter):
     def handle_pre_invocation(
         self, payload: dict[str, Any], cfg: ThinOrchConfig
     ) -> dict[str, Any]:
-        return super().handle_user_prompt_submit(payload, cfg)
+        return super().handle_user_prompt_submit(
+            payload, cfg, only_reset_warn_on_new_prompt=True
+        )
 
     def format_pre_allow(self) -> dict[str, Any]:
         return {"decision": "allow"}

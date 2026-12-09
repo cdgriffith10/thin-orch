@@ -8,7 +8,7 @@ from typing import Any
 
 from thin_orch.core.config import ThinOrchConfig, load_config
 from thin_orch.core.daily_log import maybe_spawn_daily_log_worker
-from thin_orch.core.dispatcher import dispatch_prompt
+from thin_orch.core.dispatcher import compute_prompt_hash, dispatch_prompt
 from thin_orch.core.estimator import estimate_tokens
 from thin_orch.core.grill import (
     handle_post_tool_use as grill_post_tool_use,
@@ -157,7 +157,11 @@ class BaseAdapter:
 
     # --- Event handlers ---
     def handle_user_prompt_submit(
-        self, payload: dict[str, Any], cfg: ThinOrchConfig
+        self,
+        payload: dict[str, Any],
+        cfg: ThinOrchConfig,
+        *,
+        only_reset_warn_on_new_prompt: bool = False,
     ) -> dict[str, Any]:
         skey = self.state_key(payload)
         prompt = self.extract_user_prompt(payload)
@@ -168,11 +172,18 @@ class BaseAdapter:
 
         prev_calls = int(st_before.get("inline_calls") or 0)
         prev_tokens = int(st_before.get("inline_tokens") or 0)
+        prompt_hash = compute_prompt_hash(prompt) if prompt else ""
 
         def _mut(st: dict[str, Any]) -> None:
             reset_inline_counters(st)
+            if only_reset_warn_on_new_prompt:
+                if prompt_hash and prompt_hash != str(st.get("last_user_turn_prompt_hash") or ""):
+                    st["warn_nudged_this_turn"] = False
+            else:
+                st["warn_nudged_this_turn"] = False
             if prompt:
                 st["last_user_prompt"] = prompt[:4000]
+                st["last_user_turn_prompt_hash"] = prompt_hash
 
         update_state(skey, _mut)
         emit_event(
@@ -464,20 +475,31 @@ class BaseAdapter:
             image_flat_tokens=cfg.image_flat_tokens,
         )
 
+        should_spill = est.tokens > cfg.max_inline_tokens and cfg.mode in ("enforce", "warn")
+
         # Accumulate inline_tokens only (inline_calls already atomically reserved in PreToolUse).
-        def _update(st: dict[str, Any]) -> tuple[int, int]:
+        def _update(st: dict[str, Any]) -> tuple[int, int, bool]:
             calls = int(st.get("inline_calls") or 0)
             tokens = int(st.get("inline_tokens") or 0) + est.tokens
             st["inline_tokens"] = tokens
-            return calls, tokens
+            emit_warn_nudge = False
+            if (
+                not should_spill
+                and cfg.mode == "warn"
+                and (calls >= cfg.max_inline_calls or tokens > cfg.max_inline_tokens)
+                and not st.get("warn_nudged_this_turn")
+            ):
+                st["warn_nudged_this_turn"] = True
+                emit_warn_nudge = True
+            return calls, tokens, emit_warn_nudge
 
-        new_calls, new_tokens = update_state(skey, _update)
+        new_calls, new_tokens, emit_warn_nudge = update_state(skey, _update)
 
         spilled_path = ""
         response: dict[str, Any] = {}
 
         # P3: PostToolUse output spill when single output exceeds max_inline_tokens
-        if est.tokens > cfg.max_inline_tokens and cfg.mode in ("enforce", "warn"):
+        if should_spill:
             out_text = (
                 tool_output
                 if isinstance(tool_output, str)
@@ -500,7 +522,7 @@ class BaseAdapter:
                 response = self.format_post_spill(tool_name, spill.notice)
             else:
                 response = self.format_post_warn(spill.notice)
-        elif cfg.mode == "warn" and (new_calls >= cfg.max_inline_calls or new_tokens > cfg.max_inline_tokens):
+        elif emit_warn_nudge:
             nudge = (
                 f"[thin-orch warn] Inline budget reached (calls={new_calls}/{cfg.max_inline_calls}, "
                 f"tokens={new_tokens}/{cfg.max_inline_tokens}). Delegate next step to a subagent."
